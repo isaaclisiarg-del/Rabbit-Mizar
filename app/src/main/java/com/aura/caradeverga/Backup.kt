@@ -3,6 +3,7 @@ package com.aura.caradeverga
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
+import java.time.YearMonth
 
 object Backup {
     const val MAX_BYTES = 20 * 1024 * 1024
@@ -10,14 +11,15 @@ object Backup {
     private const val ALLOCATION = "PROPORTIONAL_CUMULATIVE_V1"
     private fun obj(vararg pairs: Pair<String, Any>): JSONObject = JSONObject().apply { pairs.forEach { put(it.first, it.second) } }
     private fun <T> arr(items: List<T>, mapper: (T) -> JSONObject) = JSONArray().apply { items.forEach { put(mapper(it)) } }
-    fun encode(s: Ledger): String = obj("app" to "CaraDeVerga", "schemaVersion" to 2,
+    fun encode(s: Ledger): String = obj("app" to "CaraDeVerga", "schemaVersion" to 3,
         "interestAllocation" to ALLOCATION, "exportedAt" to System.currentTimeMillis(),
         "customers" to arr(s.customers) { obj("id" to it.id, "name" to it.name, "nickname" to it.nickname, "phone" to it.phone, "notes" to it.notes, "createdAt" to it.createdAt, "archived" to it.archived) },
         "loans" to arr(s.loans) { obj("id" to it.id, "customerId" to it.customerId, "principal" to it.principal, "interestRateBps" to it.interestRateBps, "installmentCount" to it.installmentCount, "totalAmount" to it.totalAmount, "expectedProfit" to it.expectedProfit, "loanDate" to it.loanDate, "firstDueDate" to it.firstDueDate, "frequency" to it.frequency, "createdAt" to it.createdAt, "notes" to it.notes) },
         "installments" to arr(s.installments) { obj("id" to it.id, "loanId" to it.loanId, "number" to it.number, "originalAmount" to it.originalAmount, "dueDate" to it.dueDate) },
         "payments" to arr(s.payments) { obj("id" to it.id, "installmentId" to it.installmentId, "amount" to it.amount, "paymentDate" to it.paymentDate, "createdAt" to it.createdAt) },
         "movements" to arr(s.movements) { obj("id" to it.id, "loanId" to it.loanId, "type" to it.type, "amount" to it.amount, "date" to it.date, "previousBalance" to it.previousBalance, "newBalance" to it.newBalance, "percentBps" to (it.percentBps ?: JSONObject.NULL), "interestRateBps" to (it.interestRateBps ?: JSONObject.NULL), "notes" to it.notes, "relatedId" to (it.relatedId ?: JSONObject.NULL), "createdAt" to it.createdAt) },
-        "plans" to arr(s.plans) { obj("count" to it.count, "rateBps" to it.rateBps) }).toString(2)
+        "plans" to arr(s.plans) { obj("count" to it.count, "rateBps" to it.rateBps) },
+        "inflationRates" to arr(s.inflationRates) { obj("month" to it.month, "rateBps" to it.rateBps) }).toString(2)
 
     private fun JSONObject.num(key: String): Long {
         val value = get(key)
@@ -36,7 +38,7 @@ object Backup {
         require(text.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) { "La copia supera los 20 MB." }
         try {
             val j = JSONObject(text)
-            require(j.str("app") == "CaraDeVerga" && j.int("schemaVersion") in 1..2 && j.str("interestAllocation") == ALLOCATION) { "Esta copia no es compatible con CaraDeVerga." }
+            require(j.str("app") == "CaraDeVerga" && j.int("schemaVersion") in 1..3 && j.str("interestAllocation") == ALLOCATION) { "Esta copia no es compatible con CaraDeVerga." }
             val schemaVersion = j.int("schemaVersion")
             val s = Ledger(
                 j.list("customers") { Customer(it.num("id"), it.str("name"), it.str("nickname"), it.str("phone"), it.str("notes"), it.num("createdAt"), it.bool("archived")) },
@@ -44,7 +46,8 @@ object Backup {
                 j.list("installments") { Installment(it.num("id"), it.num("loanId"), it.int("number"), it.num("originalAmount"), it.str("dueDate")) },
                 j.list("payments") { Payment(it.num("id"), it.num("installmentId"), it.num("amount"), it.str("paymentDate"), it.num("createdAt")) },
                 j.list("plans") { Plan(it.int("count"), it.int("rateBps")) },
-                if (schemaVersion >= 2) j.list("movements") { m -> LoanMovement(m.num("id"), m.num("loanId"), m.str("type"), m.num("amount"), m.str("date"), m.num("previousBalance"), m.num("newBalance"), if (m.isNull("percentBps")) null else m.int("percentBps"), if (m.isNull("interestRateBps")) null else m.int("interestRateBps"), m.str("notes"), if (m.isNull("relatedId")) null else m.num("relatedId"), m.num("createdAt")) } else emptyList())
+                if (schemaVersion >= 2) j.list("movements") { m -> LoanMovement(m.num("id"), m.num("loanId"), m.str("type"), m.num("amount"), m.str("date"), m.num("previousBalance"), m.num("newBalance"), if (m.isNull("percentBps")) null else m.int("percentBps"), if (m.isNull("interestRateBps")) null else m.int("interestRateBps"), m.str("notes"), if (m.isNull("relatedId")) null else m.num("relatedId"), m.num("createdAt")) } else emptyList(),
+                if (schemaVersion >= 3) j.list("inflationRates") { MonthlyInflation(it.str("month"), it.int("rateBps")) } else emptyList())
             validate(s, today)
             return s
         } catch (e: IllegalArgumentException) { throw e }
@@ -97,6 +100,9 @@ object Backup {
             require(m.type in setOf(MovementType.PARTIAL_PAYMENT, MovementType.CAPITAL_EXTENSION, MovementType.CONDITIONS_EDITED, MovementType.RESCHEDULED, MovementType.CORRECTION)) { "Tipo de movimiento desconocido." }
             if (m.type == MovementType.CAPITAL_EXTENSION) require(m.relatedId != null && s.installmentById.containsKey(m.relatedId)) { "Una ampliación no tiene una cuota asociada." }
         }
+        require(s.inflationRates.map { it.month }.distinct().size == s.inflationRates.size && s.inflationRates.all {
+            runCatching { YearMonth.parse(it.month).toString() == it.month }.getOrDefault(false) && it.rateBps in 0..100_000
+        }) { "La copia contiene tasas mensuales de inflación inválidas." }
         // Fail before restore if aggregate monetary values cannot be represented.
         s.loans.fold(0L) { a, l -> Math.addExact(a, l.totalAmount) }
     }

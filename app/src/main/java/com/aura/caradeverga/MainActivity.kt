@@ -167,7 +167,9 @@ fun CaraApp(vm: AppViewModel, appearanceMode: AppearanceMode = AppearanceMode.SY
                 else -> when (tab) {
                     0 -> HomeScreen(s, today) { installmentId = it.id }
                     1 -> CustomersScreen(s, today, onCustomer = { goCustomer(it.id) }, onCreate = { continueAfterCustomer = false; editCustomer = 0L })
-                    2 -> SummaryScreen(s, today)
+                    2 -> SummaryScreen(s, today, busy) { month, rate ->
+                        vm.action("Inflación guardada para ${month}.") { vm.repository.updateInflationRate(month, rate) }
+                    }
                     3 -> SettingsScreen(s, busy,
                         onPlans = { plans -> vm.action("Planes guardados. Los préstamos anteriores conservan su tasa.") { vm.repository.updatePlans(plans) } },
                         onExport = { export.launch("CaraDeVerga-${today}.json") },
@@ -214,7 +216,7 @@ fun CaraApp(vm: AppViewModel, appearanceMode: AppearanceMode = AppearanceMode.SY
     pendingImport?.let { imported -> AlertDialog(onDismissRequest = { if (!busy) vm.pendingImport.value = null }, modifier = Modifier.fillMaxWidth(0.92f),
         properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("¿Restaurar esta copia?") }, text = {
-            Text("${imported.customers.size} clientes · ${imported.loans.size} préstamos · ${imported.payments.size} pagos · ${imported.movements.size} movimientos\n\nReemplazará TODOS los datos y planes actuales. Exportá primero una copia si querés conservarlos.")
+            Text("${imported.customers.size} clientes · ${imported.loans.size} préstamos · ${imported.payments.size} pagos · ${imported.movements.size} movimientos · ${imported.inflationRates.size} tasas mensuales\n\nReemplazará TODOS los datos y planes actuales. Exportá primero una copia si querés conservarlos.")
         }, confirmButton = { TextButton(enabled = !busy, onClick = {
             vm.action("Copia restaurada.", after = { vm.pendingImport.value = null; route = "main"; tab = 0; installmentId = 0L }) { vm.repository.restore(imported, today) }
         }) { Text("Reemplazar y restaurar") } }, dismissButton = { TextButton(enabled = !busy, onClick = { vm.pendingImport.value = null }) { Text("Cancelar") } }) }

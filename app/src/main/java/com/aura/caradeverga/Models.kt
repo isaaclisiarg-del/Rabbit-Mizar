@@ -8,6 +8,7 @@ import java.text.NumberFormat
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 
 @Entity(tableName = "customers")
@@ -57,6 +58,9 @@ object MovementType {
 
 @Entity(tableName = "plans")
 data class Plan(@PrimaryKey val count: Int, val rateBps: Int)
+
+@Entity(tableName = "inflation_rates")
+data class MonthlyInflation(@PrimaryKey val month: String, val rateBps: Int)
 
 // Form input only. Historical payments become ordinary payment movements on save.
 data class PreviousPayment(val installmentNumber: Int, val amount: Long, val date: LocalDate)
@@ -138,12 +142,13 @@ data class CustomerLoanAmounts(val originalCapital: Long, val agreedInterest: Lo
 data class Ledger(val customers: List<Customer> = emptyList(), val loans: List<Loan> = emptyList(),
     val installments: List<Installment> = emptyList(), val payments: List<Payment> = emptyList(),
     val plans: List<Plan> = (1..4).map { Plan(it, it * 1500) },
-    val movements: List<LoanMovement> = emptyList()) {
+    val movements: List<LoanMovement> = emptyList(), val inflationRates: List<MonthlyInflation> = emptyList()) {
     val customerById by lazy { customers.associateBy { it.id } }
     val loanById by lazy { loans.associateBy { it.id } }
     val installmentById by lazy { installments.associateBy { it.id } }
     val paymentsByInstallment by lazy { payments.groupBy { it.installmentId } }
     val movementsByLoan by lazy { movements.groupBy { it.loanId } }
+    val inflationByMonth by lazy { inflationRates.associateBy { it.month } }
     val installmentsByLoan by lazy { installments.groupBy { it.loanId } }
     val loansByCustomer by lazy { loans.groupBy { it.customerId } }
     fun paid(i: Installment): Long = paymentsByInstallment[i.id].orEmpty().sumOf { it.amount }
@@ -228,6 +233,37 @@ data class Ledger(val customers: List<Customer> = emptyList(), val loans: List<L
             selected.sumOf { it.originalAmount }, selected.sumOf { expectedById.getValue(it.id) },
             collected.sumOf { it.payment.amount }, collected.sumOf { it.principal }, collected.sumOf { it.interest },
             selected.sumOf { remaining(it) }, selected.filter { overdue(it, today) }.sumOf { remaining(it) })
+    }
+    fun projectedInflationLoss(today: LocalDate, fallbackRateBps: Int): Long = installments
+        .filter { remaining(it) > 0L }
+        .sumOf { item ->
+            val due = LocalDate.parse(item.dueDate)
+            InflationMath.loss(remaining(item), today, if (due > today) due else today.plusMonths(1), inflationByMonth, fallbackRateBps)
+        }
+    fun historicalInflationLoss(today: LocalDate, fallbackRateBps: Int): Long = payments
+        .filter { it.paymentDate < today.toString() }
+        .sumOf { payment -> InflationMath.loss(payment.amount, LocalDate.parse(payment.paymentDate), today, inflationByMonth, fallbackRateBps) }
+}
+
+object InflationMath {
+    fun loss(amount: Long, from: LocalDate, until: LocalDate,
+        rates: Map<String, MonthlyInflation>, fallbackRateBps: Int): Long {
+        require(amount >= 0 && fallbackRateBps in 0..100_000)
+        if (until <= from || amount == 0L) return 0L
+        var cursor = from
+        var realValue = BigDecimal(amount)
+        while (cursor < until) {
+            val month = YearMonth.from(cursor)
+            val boundary = minOf(until, month.plusMonths(1).atDay(1))
+            val days = ChronoUnit.DAYS.between(cursor, boundary)
+            val bps = rates[month.toString()]?.rateBps ?: fallbackRateBps
+            require(bps in 0..100_000)
+            val portion = BigDecimal(bps).multiply(BigDecimal(days))
+                .divide(BigDecimal(10_000L * month.lengthOfMonth()), 16, RoundingMode.HALF_UP)
+            realValue = realValue.divide(BigDecimal.ONE.add(portion), 16, RoundingMode.HALF_UP)
+            cursor = boundary
+        }
+        return (BigDecimal(amount).subtract(realValue)).setScale(0, RoundingMode.HALF_UP).longValueExact().coerceAtLeast(0L)
     }
 }
 

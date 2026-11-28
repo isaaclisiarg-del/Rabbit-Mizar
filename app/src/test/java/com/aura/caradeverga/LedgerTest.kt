@@ -184,6 +184,23 @@ class LedgerTest {
         assertTrue(updated.movements.any { it.type == MovementType.RESCHEDULED })
     }
 
+    @Test fun monthlyInflationIsInformationalPersistentAndIncludedInBackup() = runBlocking {
+        assertEquals(9_091L, InflationMath.loss(100_000, LocalDate.of(2026, 10, 1), LocalDate.of(2026, 11, 1),
+            mapOf("2026-10" to MonthlyInflation("2026-10", 1000)), 0))
+        val month = YearMonth.from(today)
+        repo.updateInflationRate(month, 1000)
+        val customer = isaac()
+        val loanId = loan(customer, 200_000, 2, due = today.plusMonths(2))
+        val s = repo.snapshot()
+        assertEquals(1000, s.inflationByMonth[month.toString()]?.rateBps)
+        assertEquals(260_000L, s.loanById.getValue(loanId).totalAmount)
+        assertEquals(260_000L, s.balance(s.loanById.getValue(loanId)))
+        assertTrue(s.projectedInflationLoss(today, 1000) > 0L)
+        assertEquals(s, Backup.decode(Backup.encode(s), today))
+        db.close(); db = AppDatabase.open(context, name); repo = Repository(db)
+        assertEquals(1000, repo.snapshot().inflationByMonth[month.toString()]?.rateBps)
+    }
+
     @Test fun overduePartialAndPaidTransitions() = runBlocking {
         val l = loan(isaac())
         var s = repo.snapshot(); val i = s.installmentsByLoan.getValue(l).first()
@@ -218,7 +235,7 @@ class LedgerTest {
         val invalid = original.copy(payments = original.payments + Payment(id = 999, installmentId = original.installments.first().id, amount = Long.MAX_VALUE, paymentDate = today.toString()))
         assertTrue(runCatching { repo.restore(invalid, today) }.isFailure)
         assertEquals(original, repo.snapshot())
-        assertTrue(runCatching { Backup.decode(encoded.replace("\"schemaVersion\": 2", "\"schemaVersion\": 99"), today) }.isFailure)
+        assertTrue(runCatching { Backup.decode(encoded.replace("\"schemaVersion\": 3", "\"schemaVersion\": 99"), today) }.isFailure)
         val duplicate = original.copy(customers = original.customers + original.customers.first())
         assertTrue(runCatching { repo.restore(duplicate, today) }.isFailure)
         assertEquals(original, repo.snapshot())

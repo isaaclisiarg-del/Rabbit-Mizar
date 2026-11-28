@@ -5,22 +5,25 @@ import androidx.room.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.time.LocalDate
+import java.time.YearMonth
 
 @Dao
 interface LedgerDao {
-    @Query("SELECT (SELECT COUNT(*) FROM customers) + (SELECT COUNT(*) FROM loans) + (SELECT COUNT(*) FROM installments) + (SELECT COUNT(*) FROM payments) + (SELECT COUNT(*) FROM plans) + (SELECT COUNT(*) FROM loan_movements)")
+    @Query("SELECT (SELECT COUNT(*) FROM customers) + (SELECT COUNT(*) FROM loans) + (SELECT COUNT(*) FROM installments) + (SELECT COUNT(*) FROM payments) + (SELECT COUNT(*) FROM plans) + (SELECT COUNT(*) FROM loan_movements) + (SELECT COUNT(*) FROM inflation_rates)")
     fun changes(): Flow<Long>
     @Query("SELECT * FROM customers ORDER BY name COLLATE NOCASE, id") suspend fun customers(): List<Customer>
     @Query("SELECT * FROM loans ORDER BY loanDate DESC, id DESC") suspend fun loans(): List<Loan>
     @Query("SELECT * FROM installments ORDER BY dueDate, loanId, number") suspend fun installments(): List<Installment>
     @Query("SELECT * FROM payments ORDER BY paymentDate, createdAt, id") suspend fun payments(): List<Payment>
     @Query("SELECT * FROM loan_movements ORDER BY date, createdAt, id") suspend fun movements(): List<LoanMovement>
+    @Query("SELECT * FROM inflation_rates ORDER BY month") suspend fun inflationRates(): List<MonthlyInflation>
     @Query("SELECT * FROM plans ORDER BY count") suspend fun plans(): List<Plan>
     @Insert suspend fun addCustomer(c: Customer): Long
     @Insert suspend fun addLoan(l: Loan): Long
     @Insert suspend fun addInstallments(items: List<Installment>): List<Long>
     @Insert suspend fun addPayment(p: Payment): Long
     @Insert suspend fun addMovement(m: LoanMovement): Long
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun saveInflationRate(rate: MonthlyInflation)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun savePlans(items: List<Plan>)
     @Update suspend fun editCustomer(c: Customer)
     @Update suspend fun editLoan(l: Loan)
@@ -32,6 +35,7 @@ interface LedgerDao {
     @Query("DELETE FROM payments WHERE id = :id") suspend fun deletePayment(id: Long)
     @Query("DELETE FROM loan_movements WHERE id = :id") suspend fun deleteMovement(id: Long)
     @Query("DELETE FROM loan_movements") suspend fun clearMovements()
+    @Query("DELETE FROM inflation_rates") suspend fun clearInflationRates()
     @Query("DELETE FROM payments") suspend fun clearPayments()
     @Query("DELETE FROM installments") suspend fun clearInstallments()
     @Query("DELETE FROM loans") suspend fun clearLoans()
@@ -39,13 +43,19 @@ interface LedgerDao {
     @Query("DELETE FROM plans") suspend fun clearPlans()
 }
 
-@Database(entities = [Customer::class, Loan::class, Installment::class, Payment::class, Plan::class, LoanMovement::class], version = 2, exportSchema = true)
+@Database(entities = [Customer::class, Loan::class, Installment::class, Payment::class, Plan::class, LoanMovement::class, MonthlyInflation::class], version = 3, exportSchema = true)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun dao(): LedgerDao
     companion object {
         fun open(context: Context, name: String = "caradeverga.db"): AppDatabase =
             Room.databaseBuilder(context.applicationContext, AppDatabase::class.java, name)
-                .addMigrations(MIGRATION_1_2).build()
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
+    }
+}
+
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS inflation_rates (`month` TEXT NOT NULL, `rateBps` INTEGER NOT NULL, PRIMARY KEY(`month`))")
     }
 }
 
@@ -65,7 +75,7 @@ class Repository(val db: AppDatabase) {
         if (dao.plans().isEmpty()) dao.savePlans((1..4).map { Plan(it, it * 1500) })
     }
     suspend fun snapshot(): Ledger = db.withTransaction {
-        Ledger(dao.customers(), dao.loans(), dao.installments(), dao.payments(), dao.plans(), dao.movements())
+        Ledger(dao.customers(), dao.loans(), dao.installments(), dao.payments(), dao.plans(), dao.movements(), dao.inflationRates())
     }
     suspend fun saveCustomer(customer: Customer): Long = db.withTransaction {
         val c = customer.copy(name = customer.name.trim(), nickname = customer.nickname.trim(), phone = customer.phone.trim(), notes = customer.notes.trim())
@@ -261,16 +271,21 @@ class Repository(val db: AppDatabase) {
         require(plans.map { it.count }.sorted() == listOf(1, 2, 3, 4) && plans.all { it.rateBps in 0..100_000 }) { "Planes inválidos." }
         dao.savePlans(plans)
     }
+    suspend fun updateInflationRate(month: YearMonth, rateBps: Int) = db.withTransaction {
+        require(rateBps in 0..100_000) { "La inflación debe estar entre 0 y 1.000 %." }
+        dao.saveInflationRate(MonthlyInflation(month.toString(), rateBps))
+    }
     suspend fun restore(ledger: Ledger, today: LocalDate = LocalDate.now()) {
         Backup.validate(ledger, today)
         db.withTransaction {
-            dao.clearPayments(); dao.clearInstallments(); dao.clearLoans(); dao.clearCustomers(); dao.clearPlans()
+            dao.clearPayments(); dao.clearInstallments(); dao.clearLoans(); dao.clearCustomers(); dao.clearPlans(); dao.clearInflationRates()
             ledger.customers.forEach { dao.addCustomer(it) }
             ledger.loans.forEach { dao.addLoan(it) }
             dao.addInstallments(ledger.installments)
             ledger.payments.forEach { dao.addPayment(it) }
             ledger.movements.forEach { dao.addMovement(it) }
             dao.savePlans(ledger.plans)
+            ledger.inflationRates.forEach { dao.saveInflationRate(it) }
         }
     }
     suspend fun loadDemo(today: LocalDate = LocalDate.now()) = db.withTransaction {

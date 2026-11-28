@@ -3,6 +3,7 @@ package com.aura.caradeverga
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -13,6 +14,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import java.text.Normalizer
 import java.time.DayOfWeek
@@ -361,10 +363,22 @@ fun LoanScreen(s: Ledger, l: Loan, today: LocalDate, busy: Boolean, onInstallmen
 }
 
 @Composable
-fun SummaryScreen(s: Ledger, today: LocalDate) {
+fun SummaryScreen(s: Ledger, today: LocalDate, busy: Boolean = false,
+    onInflationRate: (YearMonth, Int) -> Unit = { _, _ -> }) {
     var selected by rememberSaveable { mutableStateOf(YearMonth.from(today).toString()) }
     val month = YearMonth.parse(selected)
     val summary = s.monthly(month, today)
+    var inflationText by remember(s.inflationRates, selected) {
+        mutableStateOf(s.inflationByMonth[selected]?.let { Money.rate(it.rateBps).removeSuffix(" %") } ?: "")
+    }
+    var inflationError by remember { mutableStateOf<String?>(null) }
+    val inflationBps = runCatching { Money.parseRate(inflationText) }.getOrNull()
+    val inflationFallback = inflationBps ?: s.inflationByMonth[selected]?.rateBps ?: 0
+    val projectedLoss = s.projectedInflationLoss(today, inflationFallback)
+    val historicalLoss = s.historicalInflationLoss(today, inflationFallback)
+    val historicalNominal = s.payments.filter { it.paymentDate < today.toString() }.sumOf { it.amount }
+    val projectedLossBps = if (s.pending > 0) Money.fraction(projectedLoss, 10_000, s.pending).toInt() else 0
+    val historicalLossBps = if (historicalNominal > 0) Money.fraction(historicalLoss, 10_000, historicalNominal).toInt() else 0
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item { Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
             IconButton(enabled = month.year > 1900, onClick = { selected = month.minusMonths(1).toString() }) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Mes anterior") }
@@ -372,6 +386,25 @@ fun SummaryScreen(s: Ledger, today: LocalDate) {
             IconButton(enabled = month.year < 2200, onClick = { selected = month.plusMonths(1).toString() }) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Mes siguiente") }
         } }
         item { TextButton(onClick = { selected = YearMonth.from(today).toString() }) { Text("Mes actual") } }
+        item { Section("Inflación · estimación informativa", "Guardá una tasa por mes. Los meses sin dato usan la tasa que estás editando como referencia.") }
+        item { Card { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Inflación de ${month.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.forLanguageTag("es-AR"))).replaceFirstChar { it.titlecase() }}", style = MaterialTheme.typography.titleMedium)
+            OutlinedTextField(inflationText, { if (it.length <= 8) inflationText = it; inflationError = null }, Modifier.fillMaxWidth(),
+                label = { Text("Tasa mensual") }, suffix = { Text("%") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), enabled = !busy)
+            Button(enabled = !busy && inflationBps != null, onClick = {
+                runCatching { onInflationRate(month, requireNotNull(inflationBps)) }
+                    .onFailure { inflationError = it.message ?: "No se pudo guardar la tasa." }
+            }, modifier = Modifier.fillMaxWidth()) { Text("Guardar tasa del mes") }
+            FormError(inflationError)
+            HorizontalDivider()
+            AmountRow("Saldo nominal pendiente", s.pending)
+            AmountRow("Erosión proyectada hasta el próximo cobro", projectedLoss, true)
+            Text("${Money.rate(projectedLossBps)} del saldo nominal", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            AmountRow("Erosión estimada de cobros anteriores", historicalLoss)
+            Text("${Money.rate(historicalLossBps)} de los cobros anteriores", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("La proyección conserva las cuotas en su valor nominal y calcula solo su pérdida de poder de compra. No cambia saldos, intereses ni fechas.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } } }
         item { Metric("Intereses efectivamente cobrados", summary.interestCollected, Modifier.fillMaxWidth()) }
         item { Section("Dinero que se movió en el mes") }
         item { Card { Column(Modifier.padding(16.dp)) {

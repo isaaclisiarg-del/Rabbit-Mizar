@@ -29,7 +29,7 @@ La versión 1.1.0 conserva el esquema de base de datos y el formato de backup de
 
 La pantalla de detalles permite editar el prestatario y las condiciones, reprogramar vencimientos, registrar abonos independientes de las cuotas y ampliar el capital dentro del mismo préstamo. Los abonos admiten importe o porcentaje del saldo/total, muestran el equivalente antes de guardar y fijan el importe en pesos. Las ampliaciones conservan el capital inicial y registran por separado el desembolso, tasa y fecha; la asignación de intereses solo incorpora esa ampliación a pagos fechados desde su entrega. El historial conserva los abonos, ampliaciones, cambios y correcciones.
 
-El saldo y los contratos no se alteran por la estimación de inflación. Se guarda una tasa por mes, visible en Resumen; las tasas viajan en el backup. La pérdida pasada estima la erosión de cobros recibidos usando las tasas mensuales registradas, y la futura proyecta el saldo pendiente hasta sus vencimientos. Para meses sin tasa guardada se usa la tasa que se está editando como referencia.
+El saldo y los contratos no se alteran por la estimación de inflación. Se guarda una tasa por mes, visible en Resumen; las tasas viajan en el backup. La pérdida pasada estima la erosión de cobros recibidos usando las tasas mensuales registradas, y la futura proyecta el saldo pendiente hasta su vencimiento (o un mes para cuotas vencidas). Para meses sin tasa guardada se usa la tasa que se está editando como referencia.
 
 La base pasa a la versión 3 con migraciones no destructivas 1→2→3: agregan observaciones, movimientos y tasas mensuales. Las copias nuevas usan esquema 3; el importador acepta esquemas 1 y 2 anteriores. `versionCode=4`, `versionName=1.3.0`.
 

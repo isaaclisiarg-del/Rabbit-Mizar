@@ -1,4 +1,4 @@
-# CaraDeVerga 1.1.0
+# Rabbit: Mizar 1.3.0
 
 App Android nativa para clientes recurrentes, préstamos independientes, cuotas y cobros. Funciona offline y no solicita permiso de Internet. Android 8.0 o posterior.
 
@@ -24,6 +24,12 @@ Por ejemplo, un préstamo de $ 200.000 en 3 cuotas al 45 % conserva su total de 
 Los pagos anteriores se incluyen en el Resumen del mes en que se recibieron. El capital prestado corresponde a la fecha original, no al día en que se cargó en la app. No se vuelve a cobrar interés sobre el saldo. Todo se guarda en una única transacción: un error en cualquier pago impide guardar registros incompletos. Los borradores todavía no afectan la caja y se conservan al recrear la pantalla, por ejemplo al rotar el teléfono.
 
 La versión 1.1.0 conserva el esquema de base de datos y el formato de backup de 1.0.0. La misma firma permite actualizar sin desinstalar.
+
+## 1.3.0 · Préstamos dinámicos
+
+La pantalla de detalles permite editar el prestatario y las condiciones, reprogramar vencimientos, registrar abonos independientes de las cuotas y ampliar el capital dentro del mismo préstamo. Los abonos admiten importe o porcentaje del saldo/total, muestran el equivalente antes de guardar y fijan el importe en pesos. Las ampliaciones conservan el capital inicial y registran por separado el desembolso, tasa y fecha; la asignación de intereses solo incorpora esa ampliación a pagos fechados desde su entrega. El historial conserva los abonos, ampliaciones, cambios y correcciones.
+
+La base pasa a la versión 2 con una migración no destructiva que agrega observaciones y movimientos. Las copias exportadas usan esquema 2; el importador sigue leyendo copias de esquema 1. `versionCode=4`, `versionName=1.3.0`.
 
 ## Reglas de dinero y fechas
 

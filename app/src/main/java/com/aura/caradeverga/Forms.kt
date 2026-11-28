@@ -3,6 +3,7 @@ package com.aura.caradeverga
 import android.app.DatePickerDialog
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -277,7 +278,9 @@ fun PaymentDialog(s: Ledger, i: Installment, today: LocalDate, busy: Boolean, on
                         Text(Money.format(p.amount), style = MaterialTheme.typography.titleSmall)
                         Text(displayDate(p.paymentDate), style = MaterialTheme.typography.bodySmall)
                     }
-                    IconButton(enabled = !busy, onClick = { onDelete(p) }) { Icon(Icons.Default.Delete, "Eliminar pago de ${Money.format(p.amount)}") }
+                    if (s.movements.none { it.type == MovementType.PARTIAL_PAYMENT && it.createdAt == p.createdAt }) {
+                        IconButton(enabled = !busy, onClick = { onDelete(p) }) { Icon(Icons.Default.Delete, "Eliminar pago de ${Money.format(p.amount)}") }
+                    } else Text("Corregir desde el historial", style = MaterialTheme.typography.labelSmall)
                 }
             }
         } }, confirmButton = {
@@ -292,6 +295,131 @@ fun PaymentDialog(s: Ledger, i: Installment, today: LocalDate, busy: Boolean, on
             }) { Text("Registrar pago") }
             else TextButton(onClick = onDismiss) { Text("Cerrar") }
         }, dismissButton = { if (remaining > 0) TextButton(enabled = !busy, onClick = onDismiss) { Text("Cancelar") } })
+}
+
+@Composable
+fun LoanPaymentDialog(s: Ledger, loan: Loan, today: LocalDate, busy: Boolean, onDismiss: () -> Unit,
+    onSave: (Long, LocalDate, Int?, String) -> Unit) {
+    var mode by rememberSaveable(loan.id) { mutableStateOf("MONEY") }
+    var basis by rememberSaveable(loan.id) { mutableStateOf("BALANCE") }
+    var input by rememberSaveable(loan.id) { mutableStateOf("") }
+    var date by rememberSaveable(loan.id) { mutableStateOf(today.toString()) }
+    var notes by rememberSaveable(loan.id) { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val balance = s.balance(loan)
+    val total = if (basis == "BALANCE") balance else loan.totalAmount
+    val amount = runCatching {
+        if (mode == "MONEY") Money.parse(input) else {
+            val pct = Money.parseRate(input)
+            require(pct in 1..10_000) { "Ingresá un porcentaje mayor que 0 y hasta 100 %." }
+            Money.fraction(total, pct.toLong(), 10_000L)
+        }
+    }.getOrNull()
+    AlertDialog(onDismissRequest = onDismiss, modifier = Modifier.fillMaxWidth(.92f), properties = DialogProperties(usePlatformDefaultWidth = false),
+        title = { Text("Registrar abono") }, text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Saldo pendiente: ${Money.format(balance)}")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = mode == "MONEY", enabled = !busy, onClick = { mode = "MONEY" }, label = { Text("Importe") })
+                    FilterChip(selected = mode == "PERCENT", enabled = !busy, onClick = { mode = "PERCENT" }, label = { Text("Porcentaje") })
+                }
+                if (mode == "PERCENT") Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(selected = basis == "BALANCE", enabled = !busy, onClick = { basis = "BALANCE" }, label = { Text("Del saldo") })
+                    FilterChip(selected = basis == "TOTAL", enabled = !busy, onClick = { basis = "TOTAL" }, label = { Text("Del total") })
+                }
+                OutlinedTextField(input, { input = it }, Modifier.fillMaxWidth(), label = { Text(if (mode == "MONEY") "Importe del abono" else "Porcentaje") },
+                    prefix = { if (mode == "MONEY") Text("$ ") }, suffix = { if (mode == "PERCENT") Text("%") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = if (mode == "MONEY") KeyboardType.Number else KeyboardType.Decimal), enabled = !busy)
+                if (amount != null) {
+                    AmountRow("Importe equivalente", amount, true)
+                    AmountRow("Nuevo saldo", balance - amount)
+                }
+                DateField("Fecha del abono", LocalDate.parse(date), !busy) { date = it.toString() }
+                OutlinedTextField(notes, { if (it.length <= 1000) notes = it }, Modifier.fillMaxWidth(), label = { Text("Observación · opcional") }, minLines = 2, maxLines = 3, enabled = !busy)
+                FormError(error)
+            }
+        }, confirmButton = { TextButton(enabled = !busy, onClick = {
+            runCatching {
+                val finalAmount = requireNotNull(amount) { "Ingresá un importe o porcentaje válido." }
+                require(finalAmount in 1..balance) { "El abono debe estar entre $ 1 y ${Money.format(balance)}." }
+                require(LocalDate.parse(date) in LocalDate.parse(loan.loanDate)..today) { "La fecha debe estar entre el préstamo y hoy." }
+                onSave(finalAmount, LocalDate.parse(date), if (mode == "PERCENT") Money.parseRate(input) else null, notes)
+            }.onFailure { error = it.message }
+        }) { Text("Confirmar abono") } }, dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("Cancelar") } })
+}
+
+@Composable
+fun ExtensionDialog(loan: Loan, today: LocalDate, defaultRate: Int, busy: Boolean, onDismiss: () -> Unit,
+    onSave: (Long, LocalDate, Int, LocalDate?, String) -> Unit) {
+    var amount by rememberSaveable(loan.id) { mutableStateOf("") }
+    var date by rememberSaveable(loan.id) { mutableStateOf(today.toString()) }
+    var due by rememberSaveable(loan.id) { mutableStateOf(today.plusMonths(1).toString()) }
+    var hasDue by rememberSaveable(loan.id) { mutableStateOf(false) }
+    var rate by rememberSaveable(loan.id) { mutableStateOf(Money.rate(defaultRate).removeSuffix(" %")) }
+    var notes by rememberSaveable(loan.id) { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    val added = runCatching { Money.parse(amount) }.getOrNull()
+    val rateBps = runCatching { Money.parseRate(rate) }.getOrNull()
+    val interest = if (added != null && rateBps != null) runCatching { LoanMath.quote(added, rateBps, 1).profit }.getOrNull() else null
+    AlertDialog(onDismissRequest = onDismiss, modifier = Modifier.fillMaxWidth(.92f), properties = DialogProperties(usePlatformDefaultWidth = false),
+        title = { Text("Ampliar préstamo") }, text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(amount, { amount = it }, Modifier.fillMaxWidth(), label = { Text("Dinero adicional entregado") }, prefix = { Text("$ ") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), enabled = !busy)
+                DateField("Fecha de entrega", LocalDate.parse(date), !busy) { date = it.toString() }
+                OutlinedTextField(rate, { rate = it }, Modifier.fillMaxWidth(), label = { Text("Interés de esta ampliación") }, suffix = { Text("%") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), enabled = !busy)
+                if (added != null && interest != null) { AmountRow("Interés de la ampliación", interest); AmountRow("Total adicional a cobrar", added + interest, true) }
+                FilterChip(selected = hasDue, enabled = !busy, onClick = { hasDue = !hasDue }, label = { Text("Definir nuevo vencimiento") })
+                if (hasDue) DateField("Vencimiento", LocalDate.parse(due), !busy) { due = it.toString() }
+                OutlinedTextField(notes, { if (it.length <= 1000) notes = it }, Modifier.fillMaxWidth(), label = { Text("Observaciones") }, minLines = 2, enabled = !busy)
+                FormError(error)
+            }
+        }, confirmButton = { TextButton(enabled = !busy, onClick = {
+            runCatching {
+                val amountValue = Money.parse(amount); val rateValue = Money.parseRate(rate); val dateValue = LocalDate.parse(date)
+                require(dateValue <= today) { "La fecha de entrega no puede ser futura." }
+                val dueValue = if (hasDue) LocalDate.parse(due).also { require(it >= dateValue) { "El vencimiento debe ser igual o posterior a la entrega." } } else null
+                onSave(amountValue, dateValue, rateValue, dueValue, notes)
+            }.onFailure { error = it.message }
+        }) { Text("Guardar ampliación") } }, dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("Cancelar") } })
+}
+
+@Composable
+fun EditLoanDialog(s: Ledger, loan: Loan, busy: Boolean, onDismiss: () -> Unit,
+    onSave: (String, Long, Int, Int, LocalDate, LocalDate, Frequency, String) -> Unit,
+    rescheduleOnly: Boolean = false) {
+    val customer = s.customerById.getValue(loan.customerId)
+    var name by rememberSaveable(loan.id) { mutableStateOf(customer.name) }
+    var principal by rememberSaveable(loan.id) { mutableStateOf(loan.principal.toString()) }
+    var rate by rememberSaveable(loan.id) { mutableStateOf(Money.rate(loan.interestRateBps).removeSuffix(" %")) }
+    var count by rememberSaveable(loan.id) { mutableIntStateOf(loan.installmentCount.coerceIn(1, 100)) }
+    var loanDate by rememberSaveable(loan.id) { mutableStateOf(loan.loanDate) }
+    var firstDue by rememberSaveable(loan.id) { mutableStateOf(loan.firstDueDate) }
+    var frequency by rememberSaveable(loan.id) { mutableStateOf(loan.frequency) }
+    var notes by rememberSaveable(loan.id) { mutableStateOf(loan.notes) }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(onDismissRequest = onDismiss, modifier = Modifier.fillMaxWidth(.92f), properties = DialogProperties(usePlatformDefaultWidth = false),
+        title = { Text(if (rescheduleOnly) "Reprogramar pagos" else "Editar préstamo") }, text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!rescheduleOnly) {
+                    OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("Prestatario") }, enabled = !busy)
+                    OutlinedTextField(principal, { principal = it }, Modifier.fillMaxWidth(), label = { Text("Capital inicial") }, prefix = { Text("$ ") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), enabled = !busy)
+                    OutlinedTextField(rate, { rate = it }, Modifier.fillMaxWidth(), label = { Text("Interés pactado") }, suffix = { Text("%") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), enabled = !busy)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        (1..maxOf(4, loan.installmentCount.coerceAtMost(100))).forEach { n ->
+                            FilterChip(selected = count == n, enabled = !busy, onClick = { count = n }, label = { Text("$n cuotas") })
+                        }
+                    }
+                    DateField("Fecha inicial", LocalDate.parse(loanDate), !busy) { loanDate = it.toString() }
+                }
+                DateField("Primer vencimiento", LocalDate.parse(firstDue), !busy) { firstDue = it.toString() }
+                Frequency.entries.forEach { f -> FilterChip(selected = frequency == f.name, enabled = !busy, onClick = { frequency = f.name }, label = { Text(f.label) }) }
+                if (!rescheduleOnly) OutlinedTextField(notes, { if (it.length <= 4000) notes = it }, Modifier.fillMaxWidth(), label = { Text("Observaciones") }, minLines = 2, maxLines = 4, enabled = !busy)
+                FormError(error)
+            }
+        }, confirmButton = { TextButton(enabled = !busy, onClick = {
+            runCatching { onSave(name, Money.parse(principal), Money.parseRate(rate), count, LocalDate.parse(loanDate), LocalDate.parse(firstDue), Frequency.valueOf(frequency), notes) }
+                .onFailure { error = it.message }
+        }) { Text(if (rescheduleOnly) "Reprogramar cuotas" else "Guardar cambios") } }, dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("Cancelar") } })
 }
 
 @Composable

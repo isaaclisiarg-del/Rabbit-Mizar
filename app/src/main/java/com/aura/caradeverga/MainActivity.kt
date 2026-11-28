@@ -88,6 +88,7 @@ fun CaraApp(vm: AppViewModel, appearanceMode: AppearanceMode = AppearanceMode.SY
     var customerId by rememberSaveable { mutableLongStateOf(0L) }
     var loanId by rememberSaveable { mutableLongStateOf(0L) }
     var installmentId by rememberSaveable { mutableLongStateOf(0L) }
+    var loanDialog by rememberSaveable { mutableStateOf("") }
     var editCustomer by rememberSaveable { mutableStateOf<Long?>(null) }
     var continueAfterCustomer by rememberSaveable { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<Confirmation?>(null) }
@@ -98,10 +99,11 @@ fun CaraApp(vm: AppViewModel, appearanceMode: AppearanceMode = AppearanceMode.SY
     // A receipt from the previous screen must not cover the next form's actions.
     LaunchedEffect(route, tab) { snack.currentSnackbarData?.dismiss() }
     val goCustomer: (Long) -> Unit = { customerId = it; route = "customer" }
-    val goLoan: (Loan) -> Unit = { customerId = it.customerId; loanId = it.id; route = "loan" }
+    val goLoan: (Loan) -> Unit = { customerId = it.customerId; loanId = it.id; loanDialog = ""; route = "loan" }
     val newLoan: (Long) -> Unit = { customerId = it; route = if (it == 0L) "select" else "newLoan" }
     val goBack: () -> Unit = {
-        route = when (route) { "loan" -> "customer"; "newLoan" -> "customer"; else -> "main" }
+        if (loanDialog.isNotEmpty()) loanDialog = ""
+        else route = when (route) { "loan" -> "customer"; "newLoan" -> "customer"; else -> "main" }
     }
     BackHandler(enabled = route != "main" && editCustomer == null && installmentId == 0L) { goBack() }
     val title = when (route) {
@@ -154,7 +156,14 @@ fun CaraApp(vm: AppViewModel, appearanceMode: AppearanceMode = AppearanceMode.SY
                     confirmation = Confirmation("¿Eliminar préstamo #${l.id}?", "Se borrarán este préstamo, sus ${l.installmentCount} cuotas y $count movimientos de pago. Sus importes dejarán de aparecer en caja. No se puede deshacer.") {
                         vm.action("Préstamo eliminado.", after = { route = "customer" }) { vm.repository.deleteLoan(l.id) }
                     }
-                }) } ?: EmptyState("Préstamo no disponible", "Volvé al historial del cliente.")
+                }, onPayment = { loanDialog = "payment" }, onExtend = { loanDialog = "extension" },
+                    onEdit = { loanDialog = "edit" }, onReschedule = { loanDialog = "reschedule" },
+                    onDeleteMovement = { movement -> confirmation = Confirmation(
+                        if (movement.type == MovementType.CAPITAL_EXTENSION) "¿Revertir esta ampliación?" else "¿Corregir este abono?",
+                        if (movement.type == MovementType.CAPITAL_EXTENSION) "Se revertirá el desembolso de ${Money.format(movement.amount)} del ${displayDate(movement.date)} y sus intereses pactados. Si hubo pagos posteriores, corregilos primero. La corrección quedará en el historial."
+                        else "Se eliminará el abono de ${Money.format(movement.amount)} del ${displayDate(movement.date)} y se restaurará el saldo anterior. La corrección quedará en el historial.") {
+                        vm.action(if (movement.type == MovementType.CAPITAL_EXTENSION) "Ampliación revertida." else "Abono corregido.") { vm.repository.deleteMovement(movement.id) }
+                    } }) } ?: EmptyState("Préstamo no disponible", "Volvé al historial del cliente.")
                 else -> when (tab) {
                     0 -> HomeScreen(s, today) { installmentId = it.id }
                     1 -> CustomersScreen(s, today, onCustomer = { goCustomer(it.id) }, onCreate = { continueAfterCustomer = false; editCustomer = 0L })
@@ -184,6 +193,19 @@ fun CaraApp(vm: AppViewModel, appearanceMode: AppearanceMode = AppearanceMode.SY
         }, onDelete = { p -> confirmation = Confirmation("¿Eliminar pago?", "Se eliminará el cobro de ${Money.format(p.amount)} del ${displayDate(p.paymentDate)}. La cuota volverá a mostrar ese saldo pendiente.") {
             vm.action("Pago eliminado.") { vm.repository.deletePayment(p.id) }
         } }) }
+    s.loanById[loanId]?.let { l -> when (loanDialog) {
+        "payment" -> LoanPaymentDialog(s, l, today, busy, onDismiss = { if (!busy) loanDialog = "" }, onSave = { amount, date, percent, notes ->
+            vm.action("Abono registrado.", after = { loanDialog = "" }) { vm.repository.registerLoanPayment(l.id, amount, date, percent, notes, today) }
+        })
+        "extension" -> ExtensionDialog(l, today, l.interestRateBps, busy, onDismiss = { if (!busy) loanDialog = "" }, onSave = { amount, date, rate, due, notes ->
+            vm.action("Préstamo ampliado.", after = { loanDialog = "" }) { vm.repository.extendLoan(l.id, amount, date, rate, due, notes, today) }
+        })
+        "edit", "reschedule" -> EditLoanDialog(s, l, busy, onDismiss = { if (!busy) loanDialog = "" }, onSave = { name, principal, rate, count, loanDate, firstDue, frequency, notes ->
+            vm.action(if (loanDialog == "reschedule") "Pagos reprogramados." else "Préstamo actualizado.", after = { loanDialog = "" }) {
+                vm.repository.editLoan(l.id, name, principal, rate, count, loanDate, firstDue, frequency, notes, today)
+            }
+        }, rescheduleOnly = loanDialog == "reschedule")
+    } }
     confirmation?.let { c -> AlertDialog(onDismissRequest = { confirmation = null }, modifier = Modifier.fillMaxWidth(0.92f),
         properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text(c.title) }, text = { Text(c.text) },
@@ -192,7 +214,7 @@ fun CaraApp(vm: AppViewModel, appearanceMode: AppearanceMode = AppearanceMode.SY
     pendingImport?.let { imported -> AlertDialog(onDismissRequest = { if (!busy) vm.pendingImport.value = null }, modifier = Modifier.fillMaxWidth(0.92f),
         properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text("¿Restaurar esta copia?") }, text = {
-            Text("${imported.customers.size} clientes · ${imported.loans.size} préstamos · ${imported.payments.size} pagos\n\nReemplazará TODOS los datos y planes actuales. Exportá primero una copia si querés conservarlos.")
+            Text("${imported.customers.size} clientes · ${imported.loans.size} préstamos · ${imported.payments.size} pagos · ${imported.movements.size} movimientos\n\nReemplazará TODOS los datos y planes actuales. Exportá primero una copia si querés conservarlos.")
         }, confirmButton = { TextButton(enabled = !busy, onClick = {
             vm.action("Copia restaurada.", after = { vm.pendingImport.value = null; route = "main"; tab = 0; installmentId = 0L }) { vm.repository.restore(imported, today) }
         }) { Text("Reemplazar y restaurar") } }, dismissButton = { TextButton(enabled = !busy, onClick = { vm.pendingImport.value = null }) { Text("Cancelar") } }) }

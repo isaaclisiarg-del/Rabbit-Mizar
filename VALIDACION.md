@@ -1,4 +1,13 @@
-# Validación de CaraDeVerga 1.1.0
+# Validación histórica de CaraDeVerga 1.1.0
+
+## Rabbit: Mizar 1.3.0 — validación de esta actualización
+
+- Se incrementó `versionCode` a 4 y `versionName` a 1.3.0.
+- Room usa esquema 2 y declara una migración 1→2 no destructiva: conserva clientes, préstamos, cuotas y pagos; agrega observaciones y la tabla de movimientos.
+- El importador admite backups JSON de esquemas 1 y 2; las exportaciones nuevas incluyen el historial de movimientos.
+- `Models.kt`, `Database.kt` y `Backup.kt` compilaron con Kotlin 2.2.20 usando stubs de Room para comprobar tipos y sintaxis. Una prueba ejecutable del modelo comprobó abono porcentual, ampliación, asignación no retroactiva del interés, saldo, capital adicional y ciclo de backup.
+- Se añadieron pruebas Robolectric para abonos, ampliaciones, edición y reprogramación; la suite Android completa no pudo ejecutarse: el wrapper necesita descargar Gradle 8.10.2 y la red del entorno rechazó esa descarga.
+- No se generó APK. El entorno no tiene Gradle ni Android SDK configurados, y no se encontró el almacén/credenciales de firma original en las ubicaciones privadas de compilación disponibles. Por eso tampoco se pudo verificar la firma ni preparar una release instalable sobre la versión existente.
 
 24 pruebas automatizadas aprobadas; 0 fallos, errores u omitidas. Compilación release firmada completada. Lint: 0 errores y 1 advertencias. Los resultados XML y las capturas renderizadas están en `verificacion/`.
 

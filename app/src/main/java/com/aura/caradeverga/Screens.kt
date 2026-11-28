@@ -285,22 +285,74 @@ fun LoanCard(s: Ledger, l: Loan, today: LocalDate, onClick: () -> Unit) {
 }
 
 @Composable
-fun LoanScreen(s: Ledger, l: Loan, today: LocalDate, busy: Boolean, onInstallment: (Installment) -> Unit, onDelete: () -> Unit) {
+fun LoanScreen(s: Ledger, l: Loan, today: LocalDate, busy: Boolean, onInstallment: (Installment) -> Unit, onDelete: () -> Unit,
+    onPayment: () -> Unit = {}, onExtend: () -> Unit = {}, onEdit: () -> Unit = {}, onReschedule: () -> Unit = {},
+    onDeleteMovement: (LoanMovement) -> Unit = {}) {
     val installments = s.installmentsByLoan[l.id].orEmpty().sortedBy { it.number }
+    val extensions = s.movementsByLoan[l.id].orEmpty().filter { it.type == MovementType.CAPITAL_EXTENSION }
+    val additionalCapital = extensions.sumOf { it.amount }
+    val paid = l.totalAmount - s.balance(l)
+    val next = installments.filter { s.remaining(it) > 0 }.minByOrNull { it.dueDate }
+    val progress = if (l.totalAmount > 0) (paid.toFloat() / l.totalAmount).coerceIn(0f, 1f) else 0f
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             Text(s.customerById.getValue(l.customerId).displayName, style = MaterialTheme.typography.headlineSmall)
-            Badge(if (s.balance(l) == 0L) "Pagado" else "Activo")
+            Badge(when { s.balance(l) == 0L -> "Liquidado"; installments.any { s.overdue(it, today) } -> "Vencido"; paid > 0L -> "Parcialmente pagado"; else -> "Pendiente" }, installments.any { s.overdue(it, today) })
         }
-        item { Metric("Capital prestado · original", l.principal, Modifier.fillMaxWidth()) }
+        item { Metric("Saldo pendiente", s.balance(l), Modifier.fillMaxWidth()) }
         item { Card { Column(Modifier.padding(16.dp)) {
             Text("Interés pactado: ${Money.rate(l.interestRateBps)}", style = MaterialTheme.typography.bodyMedium)
+            AmountRow("Capital inicial", l.principal)
+            AmountRow("Capital adicional", additionalCapital)
+            AmountRow("Capital total entregado", l.principal + additionalCapital, true)
             AmountRow("+ Intereses", l.expectedProfit)
             AmountRow("Total pactado", l.totalAmount)
             HorizontalDivider(Modifier.padding(vertical = 6.dp))
-            AmountRow("Cobrado", l.totalAmount - s.balance(l))
-            AmountRow("Pendiente actual", s.balance(l), true)
+            AmountRow("Total abonado", paid)
+            AmountRow("Ganancia recuperada", s.allocations.filter { s.installmentById[it.payment.installmentId]?.loanId == l.id }.sumOf { it.interest })
+            LinearProgressIndicator(progress = progress, modifier = Modifier.fillMaxWidth())
+            Text("${(progress * 100).toInt()} % recuperado", style = MaterialTheme.typography.labelMedium)
+            Text(if (next == null) "Sin próximos vencimientos" else "Próximo vencimiento: ${displayDate(next.dueDate)} · ${Money.format(s.remaining(next))}", style = MaterialTheme.typography.bodySmall)
             Text("${displayDate(l.loanDate)} · ${l.installmentCount} cuotas · ${Frequency.valueOf(l.frequency).label}", style = MaterialTheme.typography.bodySmall)
+            if (l.notes.isNotBlank()) Text("Observaciones: ${l.notes}", style = MaterialTheme.typography.bodySmall)
+        } } }
+        item { Section("Acciones") }
+        item { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(enabled = !busy && s.balance(l) > 0, onClick = onPayment, modifier = Modifier.weight(1f)) { Text("Registrar abono") }
+            OutlinedButton(enabled = !busy, onClick = onExtend, modifier = Modifier.weight(1f)) { Text("Ampliar préstamo") }
+        } }
+        item { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(enabled = !busy, onClick = onEdit, modifier = Modifier.weight(1f)) { Text("Editar préstamo") }
+            OutlinedButton(enabled = !busy, onClick = onReschedule, modifier = Modifier.weight(1f)) { Text("Reprogramar pagos") }
+        } }
+        item { Section("Historial de movimientos", "Ordenado por fecha. Los abonos se guardan como importes definitivos.") }
+        val movements = s.movementsByLoan[l.id].orEmpty().sortedWith(compareByDescending<LoanMovement>({ it.date }, { it.createdAt }, { it.id }))
+        items(movements, key = { "m${it.id}" }) { m ->
+            Card(Modifier.fillMaxWidth()) { Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(when (m.type) {
+                        MovementType.PARTIAL_PAYMENT -> "Abono parcial"
+                        MovementType.CAPITAL_EXTENSION -> "Ampliación de capital"
+                        MovementType.CONDITIONS_EDITED -> "Condiciones modificadas"
+                        MovementType.RESCHEDULED -> "Reprogramación"
+                        else -> "Corrección"
+                    }, style = MaterialTheme.typography.titleSmall)
+                    Text("${displayDate(m.date)} · ${Money.format(m.amount)}", style = MaterialTheme.typography.bodySmall)
+                    Text("Saldo: ${Money.format(m.previousBalance)} → ${Money.format(m.newBalance)}", style = MaterialTheme.typography.bodySmall)
+                    if (m.percentBps != null) Text("${Money.rate(m.percentBps)} aplicado · importe fijado", style = MaterialTheme.typography.bodySmall)
+                    if (m.notes.isNotBlank()) Text(m.notes, style = MaterialTheme.typography.bodySmall)
+                }
+                if (m.type == MovementType.PARTIAL_PAYMENT || m.type == MovementType.CAPITAL_EXTENSION)
+                    IconButton(enabled = !busy, onClick = { onDeleteMovement(m) }) { Icon(Icons.Default.Delete, if (m.type == MovementType.CAPITAL_EXTENSION) "Revertir ampliación" else "Corregir o quitar abono") }
+            } }
+        }
+        val represented = movements.filter { it.type == MovementType.PARTIAL_PAYMENT }.map { it.createdAt }.toSet()
+        val legacyPayments = s.payments.filter { s.installmentById[it.installmentId]?.loanId == l.id && it.createdAt !in represented }
+            .sortedWith(compareByDescending<Payment> { it.paymentDate }.thenByDescending { it.id })
+        items(legacyPayments, key = { "p${it.id}" }) { p -> Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
+            val installment = s.installmentById.getValue(p.installmentId)
+            Text("${if (s.remaining(installment) == 0L) "Pago completo" else "Pago registrado"} · cuota ${installment.number} · ${Money.format(p.amount)}", style = MaterialTheme.typography.titleSmall)
+            Text(displayDate(p.paymentDate), style = MaterialTheme.typography.bodySmall)
         } } }
         item { Section("Cuotas", "Tocá una cuota para cobrar o consultar sus pagos.") }
         items(installments, key = { it.id }) { i -> InstallmentCard(s, i, today, false) { onInstallment(i) } }

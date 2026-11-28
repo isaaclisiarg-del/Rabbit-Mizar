@@ -140,6 +140,50 @@ class LedgerTest {
         assertEquals(1, s.loans.size); assertEquals(3, s.payments.size)
     }
 
+    @Test fun percentagePaymentExtensionAndRecalculationKeepInitialCapitalSeparate() = runBlocking {
+        val customer = isaac()
+        val id = loan(customer, 200_000, 2, due = today.plusDays(10))
+        val before = repo.snapshot()
+        val priorPayment = repo.registerLoanPayment(id, 13_000, today, 500, "Cinco por ciento", today)
+        var s = repo.snapshot()
+        val movement = s.movements.single { it.id == priorPayment }
+        assertEquals(260_000L, movement.previousBalance)
+        assertEquals(247_000L, movement.newBalance)
+        assertEquals(500, movement.percentBps)
+        assertEquals(3_000L, s.allocations.sumOf { it.interest })
+        repo.extendLoan(id, 100_000, today, 1000, today.plusMonths(2), "Segundo desembolso", today)
+        s = repo.snapshot()
+        val extended = s.loanById.getValue(id)
+        assertEquals(200_000L, extended.principal)
+        assertEquals(300_000L, s.activeLoanAmounts(s.customerById.getValue(customer)).originalCapital)
+        assertEquals(370_000L, extended.totalAmount)
+        assertEquals(70_000L, extended.expectedProfit)
+        assertEquals(357_000L, s.balance(extended))
+        assertEquals(3_000L, s.allocations.sumOf { it.interest }) // Old payment keeps its original economics.
+        val backedUp = Backup.decode(Backup.encode(s), today)
+        assertEquals(s, backedUp)
+        repo.deleteMovement(priorPayment)
+        s = repo.snapshot()
+        assertEquals(370_000L, s.balance(s.loanById.getValue(id)))
+        assertTrue(s.movements.any { it.type == MovementType.CORRECTION })
+        assertTrue(s.movements.none { it.id == priorPayment })
+        assertEquals(0, before.movements.size)
+    }
+
+    @Test fun editLoanChangesBorrowerAndReschedulesFutureInstallments() = runBlocking {
+        val customer = isaac(); val id = loan(customer, 200_000, 2)
+        val s = repo.snapshot(); val first = s.installmentsByLoan.getValue(id).first()
+        repo.registerPayment(first.id, 20_000, today, today)
+        repo.editLoan(id, "Isaac Lisi", 200_000, 0, 2, today.minusMonths(1), today.plusDays(5), Frequency.WEEKLY, "Sin interés", today)
+        val updated = repo.snapshot()
+        assertEquals("Isaac Lisi", updated.customerById.getValue(customer).name)
+        assertEquals(0, updated.loanById.getValue(id).interestRateBps)
+        assertEquals("Sin interés", updated.loanById.getValue(id).notes)
+        assertEquals(today.toString(), updated.installmentsByLoan.getValue(id).first { it.number == 1 }.dueDate) // Paid installment keeps its historical due date.
+        assertEquals(today.plusDays(12).toString(), updated.installmentsByLoan.getValue(id).first { it.number == 2 }.dueDate)
+        assertTrue(updated.movements.any { it.type == MovementType.RESCHEDULED })
+    }
+
     @Test fun overduePartialAndPaidTransitions() = runBlocking {
         val l = loan(isaac())
         var s = repo.snapshot(); val i = s.installmentsByLoan.getValue(l).first()
@@ -174,7 +218,7 @@ class LedgerTest {
         val invalid = original.copy(payments = original.payments + Payment(id = 999, installmentId = original.installments.first().id, amount = Long.MAX_VALUE, paymentDate = today.toString()))
         assertTrue(runCatching { repo.restore(invalid, today) }.isFailure)
         assertEquals(original, repo.snapshot())
-        assertTrue(runCatching { Backup.decode(encoded.replace("\"schemaVersion\": 1", "\"schemaVersion\": 99"), today) }.isFailure)
+        assertTrue(runCatching { Backup.decode(encoded.replace("\"schemaVersion\": 2", "\"schemaVersion\": 99"), today) }.isFailure)
         val duplicate = original.copy(customers = original.customers + original.customers.first())
         assertTrue(runCatching { repo.restore(duplicate, today) }.isFailure)
         assertEquals(original, repo.snapshot())

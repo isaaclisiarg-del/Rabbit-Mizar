@@ -88,6 +88,7 @@ fun CaraApp(vm: AppViewModel, appearanceMode: AppearanceMode = AppearanceMode.SY
     var customerId by rememberSaveable { mutableLongStateOf(0L) }
     var loanId by rememberSaveable { mutableLongStateOf(0L) }
     var installmentId by rememberSaveable { mutableLongStateOf(0L) }
+    var correctionId by rememberSaveable { mutableLongStateOf(0L) }
     var loanDialog by rememberSaveable { mutableStateOf("") }
     var editCustomer by rememberSaveable { mutableStateOf<Long?>(null) }
     var continueAfterCustomer by rememberSaveable { mutableStateOf(false) }
@@ -158,9 +159,10 @@ fun CaraApp(vm: AppViewModel, appearanceMode: AppearanceMode = AppearanceMode.SY
                     }
                 }, onPayment = { loanDialog = "payment" }, onExtend = { loanDialog = "extension" },
                     onEdit = { loanDialog = "edit" }, onReschedule = { loanDialog = "reschedule" },
+                    onEditMovement = { correctionId = it.id; loanDialog = "correct" },
                     onDeleteMovement = { movement -> confirmation = Confirmation(
                         if (movement.type == MovementType.CAPITAL_EXTENSION) "¿Revertir esta ampliación?" else "¿Corregir este abono?",
-                        if (movement.type == MovementType.CAPITAL_EXTENSION) "Se revertirá el desembolso de ${Money.format(movement.amount)} del ${displayDate(movement.date)} y sus intereses pactados. Si hubo pagos posteriores, corregilos primero. La corrección quedará en el historial."
+                        if (movement.type == MovementType.CAPITAL_EXTENSION) "Se revertirá el desembolso de ${Money.format(movement.amount)} del ${displayDate(movement.date)} y sus intereses pactados. La corrección quedará en el historial."
                         else "Se eliminará el abono de ${Money.format(movement.amount)} del ${displayDate(movement.date)} y se restaurará el saldo anterior. La corrección quedará en el historial.") {
                         vm.action(if (movement.type == MovementType.CAPITAL_EXTENSION) "Ampliación revertida." else "Abono corregido.") { vm.repository.deleteMovement(movement.id) }
                     } }) } ?: EmptyState("Préstamo no disponible", "Volvé al historial del cliente.")
@@ -202,11 +204,28 @@ fun CaraApp(vm: AppViewModel, appearanceMode: AppearanceMode = AppearanceMode.SY
         "extension" -> ExtensionDialog(l, today, l.interestRateBps, busy, onDismiss = { if (!busy) loanDialog = "" }, onSave = { amount, date, rate, due, notes ->
             vm.action("Préstamo ampliado.", after = { loanDialog = "" }) { vm.repository.extendLoan(l.id, amount, date, rate, due, notes, today) }
         })
-        "edit", "reschedule" -> EditLoanDialog(s, l, busy, onDismiss = { if (!busy) loanDialog = "" }, onSave = { name, principal, rate, count, loanDate, firstDue, frequency, notes ->
-            vm.action(if (loanDialog == "reschedule") "Pagos reprogramados." else "Préstamo actualizado.", after = { loanDialog = "" }) {
-                vm.repository.editLoan(l.id, name, principal, rate, count, loanDate, firstDue, frequency, notes, today)
+        "correct" -> s.history(l).find { it.id == correctionId }?.let { movement ->
+            CorrectMovementDialog(movement, busy, { loanDialog = "" }) { amount, date, rate, notes ->
+                vm.action("Movimiento corregido.", after = { loanDialog = "" }) {
+                    vm.repository.correctMovement(l.id, movement.id, amount, date, rate, notes, today)
+                }
             }
-        }, rescheduleOnly = loanDialog == "reschedule")
+        }
+        "reschedule" -> ScheduleDialog(s, l, busy, { loanDialog = "" }) { changes ->
+            vm.action("Vencimientos actualizados.", after = { loanDialog = "" }) { vm.repository.reschedule(l.id, changes, today) }
+        }
+        "edit" -> EditLoanDialog(s, l, busy, onDismiss = { if (!busy) loanDialog = "" }, onSave = { name, principal, rate, count, loanDate, firstDue, frequency, notes ->
+            val applyEdit = {
+                vm.action("Préstamo actualizado.", after = { loanDialog = "" }) {
+                    vm.repository.editLoan(l.id, name, principal, rate, count, loanDate, firstDue, frequency, notes, today)
+                }
+            }
+            if (s.balance(l) < l.totalAmount && (rate != l.interestRateBps || principal != l.principal)) {
+                confirmation = Confirmation("¿Corregir las condiciones originales?",
+                    "Se recalculará cuánto de los cobros anteriores corresponde a capital e interés. Los importes cobrados se conservan.", applyEdit)
+            } else applyEdit()
+        })
+        else -> Unit
     } }
     confirmation?.let { c -> AlertDialog(onDismissRequest = { confirmation = null }, modifier = Modifier.fillMaxWidth(0.92f),
         properties = DialogProperties(usePlatformDefaultWidth = false),

@@ -178,7 +178,11 @@ data class Ledger(val customers: List<Customer> = emptyList(), val loans: List<L
         else -> InstallmentStatus.PENDING
     }
     fun completionDate(i: Installment): String? = if (remaining(i) == 0L) paymentsByInstallment[i.id].orEmpty().maxOfOrNull { it.paymentDate } else null
-    val allocations: List<Allocation> by lazy {
+    private data class Exposure(val amount: Long, val start: String, val end: String?)
+    private data class Recovery(val allocations: List<Allocation>, val exposures: List<Exposure>)
+    val allocations: List<Allocation> get() = recovery.allocations
+    private val recovery by lazy {
+        val exposures = mutableListOf<Exposure>()
         data class Tranche(val activation: String, val activationAt: Long, val total: Long, val profit: Long)
         val cumulative = mutableMapOf<Pair<Long, Int>, Long>()
         val tranches = loans.associate { loan ->
@@ -191,7 +195,7 @@ data class Ledger(val customers: List<Customer> = emptyList(), val loans: List<L
                     Tranche(m.date, m.createdAt, q.total, q.profit)
                 })
         }
-        payments.sortedWith(compareBy({ it.paymentDate }, { it.createdAt }, { it.id })).map { p ->
+        val assigned = payments.sortedWith(compareBy({ it.paymentDate }, { it.createdAt }, { it.id })).map { p ->
             val loan = loanById.getValue(installmentById.getValue(p.installmentId).loanId)
             var left = p.amount
             var interestTotal = 0L
@@ -200,6 +204,7 @@ data class Ledger(val customers: List<Customer> = emptyList(), val loans: List<L
                     val before = cumulative[loan.id to index] ?: 0L
                     val amount = minOf(left, tranche.total - before)
                     if (amount > 0) {
+                        exposures += Exposure(amount, tranche.activation, p.paymentDate)
                         val after = before + amount
                         interestTotal = Math.addExact(interestTotal,
                             Money.fraction(after, tranche.profit, tranche.total) - Money.fraction(before, tranche.profit, tranche.total))
@@ -208,9 +213,16 @@ data class Ledger(val customers: List<Customer> = emptyList(), val loans: List<L
                     }
                 }
             }
-            check(left == 0L) { "Un pago está fechado antes del capital al que se aplicó." }
+            require(left == 0L) { "Un pago está fechado antes del capital al que se aplicó." }
             Allocation(p, p.amount - interestTotal, interestTotal)
         }
+        tranches.forEach { (loanId, parts) ->
+            parts.forEachIndexed { index, part ->
+                val outstanding = part.total - (cumulative[loanId to index] ?: 0L)
+                if (outstanding > 0) exposures += Exposure(outstanding, part.activation, null)
+            }
+        }
+        Recovery(assigned, exposures)
     }
     val pending: Long get() = installments.sumOf { remaining(it) }
     val interestPending: Long get() = loans.sumOf { it.expectedProfit } - allocations.sumOf { it.interest }
@@ -220,10 +232,24 @@ data class Ledger(val customers: List<Customer> = emptyList(), val loans: List<L
         val collected = allocations.filter { YearMonth.from(LocalDate.parse(it.payment.paymentDate)) == month }
         val expectedById = mutableMapOf<Long, Long>()
         loans.forEach { l ->
+            val extensions = movementsByLoan[l.id].orEmpty().filter { it.type == MovementType.CAPITAL_EXTENSION }
+                .groupBy { it.relatedId }.mapValues { (_, movements) ->
+                    movements.map { LoanMath.quote(it.amount, it.interestRateBps ?: 0, 1) }
+                }
+            val base = LoanMath.quote(l.principal, l.interestRateBps, 1)
+            val items = installmentsByLoan[l.id].orEmpty().sortedBy { it.number }
+            val hasOriginalDistribution = items.all { i ->
+                i.originalAmount >= extensions[i.id].orEmpty().sumOf { it.total }
+            }
             var sum = 0L
-            installmentsByLoan[l.id].orEmpty().sortedBy { it.number }.forEach { i ->
-                val next = sum + i.originalAmount
-                expectedById[i.id] = Money.fraction(next, l.expectedProfit, l.totalAmount) - Money.fraction(sum, l.expectedProfit, l.totalAmount)
+            items.forEach { i ->
+                val extras = extensions[i.id].orEmpty()
+                val amount = if (hasOriginalDistribution) i.originalAmount - extras.sumOf { it.total } else i.originalAmount
+                val total = if (hasOriginalDistribution) base.total else l.totalAmount
+                val profit = if (hasOriginalDistribution) base.profit else l.expectedProfit
+                val next = sum + amount
+                expectedById[i.id] = Money.fraction(next, profit, total) - Money.fraction(sum, profit, total) +
+                    if (hasOriginalDistribution) extras.sumOf { it.profit } else 0L
                 sum = next
             }
         }
@@ -234,15 +260,42 @@ data class Ledger(val customers: List<Customer> = emptyList(), val loans: List<L
             collected.sumOf { it.payment.amount }, collected.sumOf { it.principal }, collected.sumOf { it.interest },
             selected.sumOf { remaining(it) }, selected.filter { overdue(it, today) }.sumOf { remaining(it) })
     }
+    fun history(loan: Loan): List<LoanMovement> {
+        val records = movementsByLoan[loan.id].orEmpty()
+        val groups = records.filter { it.type == MovementType.PARTIAL_PAYMENT }.map { it.createdAt }.toSet()
+        val individual = payments.filter { installmentById[it.installmentId]?.loanId == loan.id && it.createdAt !in groups }
+            .map { LoanMovement(-it.id, loan.id, "PAYMENT", it.amount, it.paymentDate, 0, 0,
+                notes = "Cuota ${installmentById.getValue(it.installmentId).number}", createdAt = it.createdAt) }
+        val changes = records.filter { it.type == MovementType.CONDITIONS_EDITED || it.type == MovementType.RESCHEDULED }
+        val initial = LoanMath.quote(loan.principal, loan.interestRateBps, 1).total - changes.sumOf { it.newBalance - it.previousBalance }
+        val origin = LoanMovement(0, loan.id, "INITIAL", initial, loan.loanDate, 0, initial, createdAt = 0)
+        var running = 0L
+        return (records + individual + origin).sortedWith(compareBy({ it.date }, { it.createdAt }, { it.id })).map { m ->
+            if (m.type == MovementType.CORRECTION) m else {
+                val change = when (m.type) {
+                    "INITIAL" -> initial
+                    "PAYMENT", MovementType.PARTIAL_PAYMENT -> -m.amount
+                    MovementType.CAPITAL_EXTENSION -> LoanMath.quote(m.amount, m.interestRateBps ?: 0, 1).total
+                    else -> m.newBalance - m.previousBalance
+                }
+                val before = running
+                running += change
+                m.copy(previousBalance = before, newBalance = running)
+            }
+        }.asReversed()
+    }
     fun projectedInflationLoss(today: LocalDate, fallbackRateBps: Int): Long = installments
         .filter { remaining(it) > 0L }
         .sumOf { item ->
             val due = LocalDate.parse(item.dueDate)
-            InflationMath.loss(remaining(item), today, if (due > today) due else today.plusMonths(1), inflationByMonth, fallbackRateBps)
+            InflationMath.loss(remaining(item), today, if (due >= today) due else today.plusMonths(1), inflationByMonth, fallbackRateBps)
         }
-    fun historicalInflationLoss(today: LocalDate, fallbackRateBps: Int): Long = payments
-        .filter { it.paymentDate < today.toString() }
-        .sumOf { payment -> InflationMath.loss(payment.amount, LocalDate.parse(payment.paymentDate), today, inflationByMonth, fallbackRateBps) }
+    fun historicalInflationLoss(today: LocalDate, fallbackRateBps: Int): Long =
+        recovery.exposures.sumOf { exposure ->
+            InflationMath.loss(exposure.amount, LocalDate.parse(exposure.start),
+                exposure.end?.let(LocalDate::parse) ?: today, inflationByMonth, fallbackRateBps)
+        }
+
 }
 
 object InflationMath {

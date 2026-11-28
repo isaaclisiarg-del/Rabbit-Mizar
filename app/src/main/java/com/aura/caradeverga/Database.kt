@@ -2,6 +2,7 @@ package com.aura.caradeverga
 
 import android.content.Context
 import androidx.room.*
+import androidx.room.migration.Migration
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.time.LocalDate
@@ -25,6 +26,8 @@ interface LedgerDao {
     @Insert suspend fun addMovement(m: LoanMovement): Long
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun saveInflationRate(rate: MonthlyInflation)
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun savePlans(items: List<Plan>)
+    @Update suspend fun editPayment(payment: Payment)
+    @Update suspend fun editMovement(movement: LoanMovement)
     @Update suspend fun editCustomer(c: Customer)
     @Update suspend fun editLoan(l: Loan)
     @Update suspend fun editInstallments(items: List<Installment>)
@@ -121,20 +124,25 @@ class Repository(val db: AppDatabase) {
         val loan = s.loanById.getValue(i.loanId)
         require(amount > 0 && amount <= s.remaining(i)) { "El pago debe ser mayor que cero y no superar ${Money.format(s.remaining(i))}." }
         require(!date.isAfter(today) && !date.isBefore(LocalDate.parse(loan.loanDate))) { "La fecha debe estar entre el préstamo y hoy." }
-        dao.addPayment(Payment(installmentId = i.id, amount = amount, paymentDate = date.toString()))
+        val stamp = nextStamp(s, loan.id)
+        val id = dao.addPayment(Payment(installmentId = i.id, amount = amount, paymentDate = date.toString(), createdAt = stamp))
+        snapshot().allocations
+        id
     }
+    private fun nextStamp(s: Ledger, loanId: Long): Long = maxOf(System.currentTimeMillis(),
+        (s.movementsByLoan[loanId].orEmpty().maxOfOrNull { it.createdAt } ?: 0L) + 1L,
+        (s.payments.filter { s.installmentById[it.installmentId]?.loanId == loanId }.maxOfOrNull { it.createdAt } ?: 0L) + 1L)
+
     suspend fun registerLoanPayment(loanId: Long, amount: Long, date: LocalDate,
         percentBps: Int? = null, notes: String = "", today: LocalDate = LocalDate.now()): Long = db.withTransaction {
         val s = snapshot(); val loan = s.loanById[loanId] ?: error("El préstamo ya no existe.")
         val before = s.balance(loan)
         require(amount > 0 && amount <= before) { "El abono debe ser mayor que cero y no superar ${Money.format(before)}." }
         require(date in LocalDate.parse(loan.loanDate)..today) { "La fecha debe estar entre el préstamo y hoy." }
-        require(percentBps == null || percentBps in 1..100_000) { "El porcentaje no es válido." }
+        require(percentBps == null || percentBps in 1..10_000) { "El porcentaje no es válido." }
         val installments = s.installmentsByLoan[loanId].orEmpty().filter { s.remaining(it) > 0 }
             .sortedWith(compareBy<Installment>({ it.dueDate }, { it.number }))
-        val stamp = maxOf(System.currentTimeMillis(),
-            (s.movementsByLoan[loanId].orEmpty().maxOfOrNull { it.createdAt } ?: 0L) + 1L,
-            (s.payments.filter { s.installmentById[it.installmentId]?.loanId == loanId }.maxOfOrNull { it.createdAt } ?: 0L) + 1L)
+        val stamp = nextStamp(s, loanId)
         var left = amount
         installments.forEach { i ->
             if (left > 0) {
@@ -143,10 +151,11 @@ class Repository(val db: AppDatabase) {
                 left -= part
             }
         }
+        snapshot().allocations
         check(left == 0L) { "No se pudo asignar el abono al saldo del préstamo." }
         dao.addMovement(LoanMovement(loanId = loanId, type = MovementType.PARTIAL_PAYMENT,
             amount = amount, date = date.toString(), previousBalance = before, newBalance = before - amount,
-            percentBps = percentBps, notes = notes.trim(), createdAt = stamp))
+            percentBps = percentBps ?: Money.fraction(amount, 10_000, before).toInt(), notes = notes.trim(), createdAt = stamp))
     }
 
     suspend fun extendLoan(loanId: Long, amount: Long, date: LocalDate, rateBps: Int,
@@ -161,20 +170,22 @@ class Repository(val db: AppDatabase) {
         val items = s.installmentsByLoan[loanId].orEmpty().sortedBy { it.number }
         val open = items.filter { s.remaining(it) > 0 }.sortedWith(compareBy({ it.dueDate }, { it.number }))
         val due = (newDueDate ?: open.firstOrNull()?.let { LocalDate.parse(it.dueDate) } ?: date.plusMonths(1))
-        require(due >= date) { "El nuevo vencimiento no puede ser anterior a la entrega." }
-        val target = open.firstOrNull() ?: items.lastOrNull()
-        val targetId = if (target != null) {
-            dao.editInstallments(listOf(target.copy(originalAmount = Math.addExact(target.originalAmount, extension.total),
-                dueDate = newDueDate?.toString() ?: if (open.isEmpty()) due.toString() else target.dueDate)))
-            target.id
-        } else dao.addInstallment(Installment(loanId = loanId, number = 1, originalAmount = extension.total, dueDate = due.toString()))
+        require(before > 0L) { "El préstamo ya está liquidado." }
+        require(newDueDate == null || due >= date) { "El nuevo vencimiento no puede ser anterior a la entrega." }
+        val target = open.first()
+        dao.editInstallments(listOf(target.copy(originalAmount = Math.addExact(target.originalAmount, extension.total),
+            dueDate = newDueDate?.toString() ?: target.dueDate)))
+        if (newDueDate != null && newDueDate.toString() != target.dueDate) {
+            dao.addMovement(LoanMovement(loanId = loanId, type = MovementType.RESCHEDULED, amount = 0,
+                date = date.toString(), previousBalance = before, newBalance = before,
+                notes = "Cuota ${target.number}: ${displayDate(target.dueDate)} → ${displayDate(newDueDate.toString())}"))
+        }
         dao.editLoan(loan.copy(totalAmount = total, expectedProfit = profit,
             installmentCount = maxOf(loan.installmentCount, items.size)))
-        val stamp = maxOf(System.currentTimeMillis(), (s.movementsByLoan[loanId].orEmpty().maxOfOrNull { it.createdAt } ?: 0L) + 1L,
-            (s.payments.filter { s.installmentById[it.installmentId]?.loanId == loanId }.maxOfOrNull { it.createdAt } ?: 0L) + 1L)
+        val stamp = nextStamp(s, loanId)
         dao.addMovement(LoanMovement(loanId = loanId, type = MovementType.CAPITAL_EXTENSION, amount = amount,
             date = date.toString(), previousBalance = before, newBalance = Math.addExact(before, extension.total),
-            interestRateBps = rateBps, notes = notes.trim(), relatedId = targetId, createdAt = stamp))
+            interestRateBps = rateBps, notes = notes.trim(), relatedId = target.id, createdAt = stamp))
     }
 
     suspend fun editLoan(loanId: Long, customerName: String, principal: Long, rateBps: Int,
@@ -194,7 +205,17 @@ class Repository(val db: AppDatabase) {
         val historicalPaid = items.associate { it.number to s.paid(it) }
         val paymentsForLoan = s.payments.filter { s.installmentById[it.installmentId]?.loanId == loanId }
         require(paymentsForLoan.all { LocalDate.parse(it.paymentDate) >= loanDate }) { "La fecha inicial no puede quedar después de pagos históricos." }
-        val revisedAmounts = quote.amounts.toMutableList().also { if (it.isNotEmpty()) it[it.lastIndex] = Math.addExact(it.last(), extensionTotal) }
+        require(extensions.all { it.date >= loanDate.toString() }) { "La fecha inicial debe preceder a las ampliaciones." }
+        val requote = principal != old.principal || rateBps != old.interestRateBps || count != old.installmentCount
+        val revisedAmounts = if (requote) quote.amounts.toMutableList().apply {
+            extensions.forEach { extension ->
+                val target = s.installmentById[extension.relatedId]?.number ?: error("Cuota de ampliación inexistente.")
+                require(target <= count) { "La cuota $target contiene una ampliación. Conservá esa cuota en el plan." }
+                this[target - 1] += LoanMath.quote(extension.amount, extension.interestRateBps ?: 0, 1).total
+            }
+        } else items.map { it.originalAmount }.toMutableList()
+        val changeDates = firstDue.toString() != old.firstDueDate || frequency.name != old.frequency
+
         require(items.filter { it.number <= count }.all { historicalPaid.getValue(it.number) <= revisedAmounts[it.number - 1] }) {
             "El nuevo plan dejaría un pago histórico por encima del monto de su cuota. Ajustá el capital o la cantidad de cuotas."
         }
@@ -208,30 +229,91 @@ class Repository(val db: AppDatabase) {
         val updated = (1..count).map { n ->
             val existing = existingByNumber[n]
             if (existing != null) existing.copy(originalAmount = revisedAmounts[n - 1],
-                dueDate = if (s.paid(existing) > 0) existing.dueDate else dates[n - 1].toString())
+                dueDate = if (!changeDates || s.paid(existing) > 0) existing.dueDate else dates[n - 1].toString())
             else Installment(loanId = loanId, number = n, originalAmount = revisedAmounts[n - 1], dueDate = dates[n - 1].toString())
         }
         // Preserve rows with payment history; remove only unused future installments beyond the new plan.
+        require(updated.all { it.dueDate >= loanDate.toString() }) { "Hay vencimientos anteriores a la nueva fecha inicial." }
         val retained = updated.filter { it.id != 0L }
         if (retained.isNotEmpty()) dao.editInstallments(retained)
         updated.filter { it.id == 0L }.forEach { dao.addInstallment(it) }
         items.filter { it.number > count }.forEach { dao.deleteInstallment(it.id) }
+        snapshot().allocations
         val movementType = if (firstDue.toString() != old.firstDueDate || frequency.name != old.frequency) MovementType.RESCHEDULED else MovementType.CONDITIONS_EDITED
-        val stamp = maxOf(System.currentTimeMillis(), (s.movementsByLoan[loanId].orEmpty().maxOfOrNull { it.createdAt } ?: 0L) + 1L,
-            (paymentsForLoan.maxOfOrNull { it.createdAt } ?: 0L) + 1L)
+        val stamp = nextStamp(s, loanId)
         dao.addMovement(LoanMovement(loanId = loanId, type = movementType,
             amount = principal - old.principal, date = today.toString(), previousBalance = s.balance(old),
             newBalance = revisedTotal - paymentsForLoan.sumOf { it.amount },
             interestRateBps = rateBps, notes = "Condiciones modificadas. ${notes.trim()}".take(4000), createdAt = stamp))
     }
 
+    suspend fun correctMovement(loanId: Long, id: Long, amount: Long, date: LocalDate, rate: Int, notes: String,
+        today: LocalDate = LocalDate.now()) = db.withTransaction {
+        val s = snapshot()
+        val loan = s.loanById.getValue(loanId)
+        require(date in LocalDate.parse(loan.loanDate)..today) { "La fecha debe estar entre el préstamo y hoy." }
+        val original = if (id < 0) s.history(loan).single { it.id == id } else s.movementsByLoan[loanId].orEmpty().single { it.id == id }
+        val before = s.balance(loan)
+        when (original.type) {
+            MovementType.CAPITAL_EXTENSION -> {
+                val old = LoanMath.quote(original.amount, original.interestRateBps ?: 0, 1)
+                val revised = LoanMath.quote(amount, rate, 1)
+                val item = s.installmentById.getValue(requireNotNull(original.relatedId))
+                val newAmount = Math.addExact(item.originalAmount - old.total, revised.total)
+                require(newAmount >= s.paid(item)) { "La corrección dejaría pagos superiores al importe de la cuota." }
+                dao.editInstallments(listOf(item.copy(originalAmount = newAmount)))
+                dao.editLoan(loan.copy(totalAmount = Math.addExact(loan.totalAmount - old.total, revised.total),
+                    expectedProfit = Math.addExact(loan.expectedProfit - old.profit, revised.profit)))
+                dao.editMovement(original.copy(amount = amount, date = date.toString(), notes = notes.trim(),
+                    interestRateBps = rate, newBalance = Math.addExact(original.previousBalance, revised.total)))
+            }
+            "PAYMENT" -> {
+                val p = s.payments.single { it.id == -id }
+                val i = s.installmentById.getValue(p.installmentId)
+                require(amount in 1..(s.remaining(i) + p.amount)) { "El pago supera el importe disponible de la cuota." }
+                dao.editPayment(p.copy(amount = amount, paymentDate = date.toString()))
+            }
+            MovementType.PARTIAL_PAYMENT -> {
+                val parts = s.payments.filter { s.installmentById[it.installmentId]?.loanId == loanId && it.createdAt == original.createdAt }
+                require(parts.sumOf { it.amount } == original.amount) { "El detalle del abono es inconsistente." }
+                if (amount == original.amount) {
+                    parts.forEach { dao.editPayment(it.copy(paymentDate = date.toString())) }
+                    dao.editMovement(original.copy(date = date.toString(), notes = notes.trim()))
+                } else {
+                    parts.forEach { dao.deletePayment(it.id) }
+                    dao.deleteMovement(id)
+                    registerLoanPayment(loanId, amount, date, notes = notes, today = today)
+                }
+            }
+            else -> error("Este movimiento se corrige desde las condiciones del préstamo.")
+        }
+        val revised = snapshot()
+        revised.allocations
+        dao.addMovement(LoanMovement(loanId = loanId, type = MovementType.CORRECTION, amount = amount,
+            date = today.toString(), previousBalance = before, newBalance = revised.balance(revised.loanById.getValue(loanId)),
+            relatedId = id, notes = "Corrección #$id · ${displayDate(original.date)} · ${Money.format(original.amount)} → ${displayDate(date.toString())} · ${Money.format(amount)}. ${original.notes}".take(4000)))
+    }
+
+    suspend fun reschedule(id: Long, changes: Map<Long, LocalDate>, today: LocalDate) = db.withTransaction {
+        val s = snapshot()
+        val loan = s.loanById.getValue(id)
+        val updates = changes.map { (key, date) ->
+            val item = s.installmentById.getValue(key)
+            require(item.loanId == id && s.remaining(item) > 0 && date >= LocalDate.parse(loan.loanDate)) { "Revisá las fechas de las cuotas pendientes." }
+            item.copy(dueDate = date.toString())
+        }
+        require(updates.isNotEmpty()) { "Elegí una nueva fecha de vencimiento." }
+        dao.editInstallments(updates)
+        val first = updates.find { it.number == 1 }
+        if (first != null) dao.editLoan(loan.copy(firstDueDate = first.dueDate))
+        dao.addMovement(LoanMovement(loanId = id, type = MovementType.RESCHEDULED, amount = 0, date = today.toString(),
+            previousBalance = s.balance(loan), newBalance = s.balance(loan),
+            notes = updates.joinToString("\n") { "Cuota ${it.number}: ${displayDate(s.installmentById.getValue(it.id).dueDate)} → ${displayDate(it.dueDate)}" }))
+    }
     suspend fun deleteMovement(id: Long) = db.withTransaction {
         val s = snapshot(); val movement = s.movements.firstOrNull { it.id == id } ?: error("El movimiento ya no existe.")
         val loan = s.loanById.getValue(movement.loanId)
         if (movement.type == MovementType.CAPITAL_EXTENSION) {
-            val laterPayments = s.payments.filter { s.installmentById[it.installmentId]?.loanId == loan.id }
-                .any { it.paymentDate > movement.date || it.paymentDate == movement.date && it.createdAt >= movement.createdAt }
-            require(!laterPayments) { "Primero corregí los pagos registrados después de esta ampliación." }
             val ext = LoanMath.quote(movement.amount, movement.interestRateBps ?: 0, 1)
             val items = s.installmentsByLoan[loan.id].orEmpty().sortedWith(compareBy({ it.dueDate }, { it.number }))
             val open = movement.relatedId?.let(s.installmentById::get)
@@ -242,9 +324,10 @@ class Repository(val db: AppDatabase) {
             dao.editLoan(loan.copy(totalAmount = loan.totalAmount - ext.total, expectedProfit = loan.expectedProfit - ext.profit,
                 installmentCount = items.size))
             dao.addMovement(LoanMovement(loanId = loan.id, type = MovementType.CORRECTION, amount = movement.amount,
-                date = movement.date, previousBalance = movement.newBalance, newBalance = movement.previousBalance,
+                date = LocalDate.now().toString(), previousBalance = s.balance(loan), newBalance = s.balance(loan) - ext.total,
                 notes = "Reversión de ampliación #${movement.id}"))
             dao.deleteMovement(movement.id)
+            snapshot().allocations
             return@withTransaction
         }
         require(movement.type == MovementType.PARTIAL_PAYMENT) { "Este tipo de movimiento no se puede quitar desde aquí." }
@@ -252,7 +335,7 @@ class Repository(val db: AppDatabase) {
         require(payments.sumOf { it.amount } == movement.amount) { "No se pudieron identificar con seguridad los pagos de este abono." }
         payments.forEach { dao.deletePayment(it.id) }
         dao.addMovement(LoanMovement(loanId = loan.id, type = MovementType.CORRECTION, amount = movement.amount,
-            date = movement.date, previousBalance = movement.newBalance, newBalance = movement.previousBalance,
+            date = LocalDate.now().toString(), previousBalance = s.balance(loan), newBalance = s.balance(loan) + movement.amount,
             notes = "Reversión del movimiento #${movement.id}"))
         dao.deleteMovement(movement.id)
     }
@@ -261,9 +344,12 @@ class Repository(val db: AppDatabase) {
         val installment = s.installmentById.getValue(payment.installmentId)
         val loan = s.loanById.getValue(installment.loanId)
         val before = s.balance(loan)
+        require(s.movementsByLoan[loan.id].orEmpty().none { it.type == MovementType.PARTIAL_PAYMENT && it.createdAt == payment.createdAt }) {
+            "Corregí el abono completo desde el historial del préstamo."
+        }
         dao.deletePayment(id)
         dao.addMovement(LoanMovement(loanId = loan.id, type = MovementType.CORRECTION, amount = payment.amount,
-            date = payment.paymentDate, previousBalance = before, newBalance = before + payment.amount,
+            date = LocalDate.now().toString(), previousBalance = before, newBalance = before + payment.amount,
             relatedId = payment.id, notes = "Pago histórico eliminado · ${displayDate(payment.paymentDate)}"))
     }
     suspend fun deleteLoan(id: Long) = dao.deleteLoan(id)

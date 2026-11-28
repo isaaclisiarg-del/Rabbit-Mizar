@@ -250,7 +250,7 @@ fun LoanCard(s: Ledger, l: Loan, today: LocalDate, onClick: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    Money.format(l.principal),
+                    Money.format(l.totalAmount - l.expectedProfit),
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -289,7 +289,7 @@ fun LoanCard(s: Ledger, l: Loan, today: LocalDate, onClick: () -> Unit) {
 @Composable
 fun LoanScreen(s: Ledger, l: Loan, today: LocalDate, busy: Boolean, onInstallment: (Installment) -> Unit, onDelete: () -> Unit,
     onPayment: () -> Unit = {}, onExtend: () -> Unit = {}, onEdit: () -> Unit = {}, onReschedule: () -> Unit = {},
-    onDeleteMovement: (LoanMovement) -> Unit = {}) {
+    onEditMovement: (LoanMovement) -> Unit = {}, onDeleteMovement: (LoanMovement) -> Unit = {}) {
     val installments = s.installmentsByLoan[l.id].orEmpty().sortedBy { it.number }
     val extensions = s.movementsByLoan[l.id].orEmpty().filter { it.type == MovementType.CAPITAL_EXTENSION }
     val additionalCapital = extensions.sumOf { it.amount }
@@ -321,19 +321,20 @@ fun LoanScreen(s: Ledger, l: Loan, today: LocalDate, busy: Boolean, onInstallmen
         item { Section("Acciones") }
         item { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(enabled = !busy && s.balance(l) > 0, onClick = onPayment, modifier = Modifier.weight(1f)) { Text("Registrar abono") }
-            OutlinedButton(enabled = !busy, onClick = onExtend, modifier = Modifier.weight(1f)) { Text("Ampliar préstamo") }
+            OutlinedButton(enabled = !busy && s.balance(l) > 0, onClick = onExtend, modifier = Modifier.weight(1f)) { Text("Ampliar préstamo") }
         } }
         item { Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(enabled = !busy, onClick = onEdit, modifier = Modifier.weight(1f)) { Text("Editar préstamo") }
-            OutlinedButton(enabled = !busy, onClick = onReschedule, modifier = Modifier.weight(1f)) { Text("Reprogramar pagos") }
+            OutlinedButton(enabled = !busy && s.balance(l) > 0, onClick = onReschedule, modifier = Modifier.weight(1f)) { Text("Reprogramar pagos") }
         } }
         item { Section("Historial de movimientos", "Ordenado por fecha. Los abonos se guardan como importes definitivos.") }
-        val movements = s.movementsByLoan[l.id].orEmpty().sortedWith(compareByDescending<LoanMovement>({ it.date }, { it.createdAt }, { it.id }))
+        val movements = s.history(l)
         items(movements, key = { "m${it.id}" }) { m ->
             Card(Modifier.fillMaxWidth()) { Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(when (m.type) {
-                        MovementType.PARTIAL_PAYMENT -> "Abono parcial"
+                        "INITIAL" -> "Préstamo inicial"
+                        "PAYMENT", MovementType.PARTIAL_PAYMENT -> if (m.newBalance == 0L) "Pago completo" else "Abono parcial"
                         MovementType.CAPITAL_EXTENSION -> "Ampliación de capital"
                         MovementType.CONDITIONS_EDITED -> "Condiciones modificadas"
                         MovementType.RESCHEDULED -> "Reprogramación"
@@ -344,18 +345,13 @@ fun LoanScreen(s: Ledger, l: Loan, today: LocalDate, busy: Boolean, onInstallmen
                     if (m.percentBps != null) Text("${Money.rate(m.percentBps)} aplicado · importe fijado", style = MaterialTheme.typography.bodySmall)
                     if (m.notes.isNotBlank()) Text(m.notes, style = MaterialTheme.typography.bodySmall)
                 }
+                if (m.type in setOf(MovementType.PARTIAL_PAYMENT, MovementType.CAPITAL_EXTENSION, "PAYMENT")) {
+                    TextButton(enabled = !busy, onClick = { onEditMovement(m) }) { Text("Editar") }
+                }
                 if (m.type == MovementType.PARTIAL_PAYMENT || m.type == MovementType.CAPITAL_EXTENSION)
                     IconButton(enabled = !busy, onClick = { onDeleteMovement(m) }) { Icon(Icons.Default.Delete, if (m.type == MovementType.CAPITAL_EXTENSION) "Revertir ampliación" else "Corregir o quitar abono") }
             } }
         }
-        val represented = movements.filter { it.type == MovementType.PARTIAL_PAYMENT }.map { it.createdAt }.toSet()
-        val legacyPayments = s.payments.filter { s.installmentById[it.installmentId]?.loanId == l.id && it.createdAt !in represented }
-            .sortedWith(compareByDescending<Payment> { it.paymentDate }.thenByDescending { it.id })
-        items(legacyPayments, key = { "p${it.id}" }) { p -> Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(12.dp)) {
-            val installment = s.installmentById.getValue(p.installmentId)
-            Text("${if (s.remaining(installment) == 0L) "Pago completo" else "Pago registrado"} · cuota ${installment.number} · ${Money.format(p.amount)}", style = MaterialTheme.typography.titleSmall)
-            Text(displayDate(p.paymentDate), style = MaterialTheme.typography.bodySmall)
-        } } }
         item { Section("Cuotas", "Tocá una cuota para cobrar o consultar sus pagos.") }
         items(installments, key = { it.id }) { i -> InstallmentCard(s, i, today, false) { onInstallment(i) } }
         item { TextButton(enabled = !busy, onClick = onDelete) { Icon(Icons.Default.Delete, null); Text("Eliminar préstamo", color = MaterialTheme.colorScheme.error) } }
@@ -374,9 +370,12 @@ fun SummaryScreen(s: Ledger, today: LocalDate, busy: Boolean = false,
     var inflationError by remember { mutableStateOf<String?>(null) }
     val inflationBps = runCatching { Money.parseRate(inflationText) }.getOrNull()
     val inflationFallback = inflationBps ?: s.inflationByMonth[selected]?.rateBps ?: 0
-    val projectedLoss = s.projectedInflationLoss(today, inflationFallback)
-    val historicalLoss = s.historicalInflationLoss(today, inflationFallback)
-    val historicalNominal = s.payments.filter { it.paymentDate < today.toString() }.sumOf { it.amount }
+    val preview = remember(s, selected, inflationBps) {
+        if (inflationBps == null) s else s.copy(inflationRates = s.inflationRates.filter { it.month != selected } + MonthlyInflation(selected, inflationBps))
+    }
+    val projectedLoss = remember(preview, today, inflationFallback) { preview.projectedInflationLoss(today, inflationFallback) }
+    val historicalLoss = remember(preview, today, inflationFallback) { preview.historicalInflationLoss(today, inflationFallback) }
+    val historicalNominal = s.loans.sumOf { it.totalAmount }
     val projectedLossBps = if (s.pending > 0) Money.fraction(projectedLoss, 10_000, s.pending).toInt() else 0
     val historicalLossBps = if (historicalNominal > 0) Money.fraction(historicalLoss, 10_000, historicalNominal).toInt() else 0
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -399,11 +398,11 @@ fun SummaryScreen(s: Ledger, today: LocalDate, busy: Boolean = false,
             FormError(inflationError)
             HorizontalDivider()
             AmountRow("Saldo nominal pendiente", s.pending)
-            AmountRow("Erosión proyectada hasta el próximo cobro", projectedLoss, true)
+            AmountRow("Pérdida proyectada hasta cada vencimiento", projectedLoss, true)
             Text("${Money.rate(projectedLossBps)} del saldo nominal", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            AmountRow("Erosión estimada de cobros anteriores", historicalLoss)
-            Text("${Money.rate(historicalLossBps)} de los cobros anteriores", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text("La proyección conserva las cuotas en su valor nominal y calcula solo su pérdida de poder de compra. No cambia saldos, intereses ni fechas.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            AmountRow("Pérdida acumulada durante los préstamos", historicalLoss)
+            Text("${Money.rate(historicalLossBps)} del importe total pactado", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Cada importe acumula pérdida desde su entrega hasta su cobro o hasta hoy si sigue pendiente. Para las cuotas vencidas se proyecta un mes más.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } } }
         item { Metric("Intereses efectivamente cobrados", summary.interestCollected, Modifier.fillMaxWidth()) }
         item { Section("Dinero que se movió en el mes") }

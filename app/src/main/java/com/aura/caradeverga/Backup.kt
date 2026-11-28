@@ -77,11 +77,11 @@ object Backup {
             require(base.profit + extProfit == l.expectedProfit && base.total + extra == l.totalAmount) { "Los importes de un préstamo no coinciden." }
             val loanDate = date(l.loanDate); val firstDue = date(l.firstDueDate)
             require(loanDate <= today && firstDue >= loanDate) { "Las fechas de un préstamo no coinciden." }
-            val dates = LoanMath.dates(firstDue, l.installmentCount, Frequency.valueOf(l.frequency))
+            Frequency.valueOf(l.frequency)
             val items = s.installmentsByLoan[l.id].orEmpty().sortedBy { it.number }
             require(items.size == l.installmentCount && items.sumOf { it.originalAmount } == l.totalAmount) { "Las cuotas de un préstamo no coinciden con el total pactado." }
             items.take(l.installmentCount).forEachIndexed { n, i ->
-                require(i.number == n + 1 && date(i.dueDate) >= firstDue) { "Las cuotas de un préstamo no coinciden." }
+                require(i.number == n + 1 && date(i.dueDate) >= loanDate) { "Las cuotas de un préstamo no coinciden." }
             }
         }
         s.installments.forEach { i ->
@@ -95,11 +95,19 @@ object Backup {
             require(p.amount > 0 && p.createdAt >= 0 && date(p.paymentDate) in date(l.loanDate)..today) { "La copia contiene un pago inválido." }
         }
         s.movements.forEach { m ->
-            require(m.loanId in s.loanById && (m.amount >= 0 || m.type == MovementType.CONDITIONS_EDITED) && m.previousBalance >= 0 && m.newBalance >= 0 && m.createdAt >= 0) { "La copia contiene un movimiento inválido." }
+            require(m.loanId in s.loanById && (m.amount >= 0 || m.type in setOf(MovementType.CONDITIONS_EDITED, MovementType.RESCHEDULED)) && m.previousBalance >= 0 && m.newBalance >= 0 && m.createdAt >= 0) { "La copia contiene un movimiento inválido." }
             date(m.date)
             require(m.type in setOf(MovementType.PARTIAL_PAYMENT, MovementType.CAPITAL_EXTENSION, MovementType.CONDITIONS_EDITED, MovementType.RESCHEDULED, MovementType.CORRECTION)) { "Tipo de movimiento desconocido." }
-            if (m.type == MovementType.CAPITAL_EXTENSION) require(m.relatedId != null && s.installmentById.containsKey(m.relatedId)) { "Una ampliación no tiene una cuota asociada." }
+            if (m.type == MovementType.CAPITAL_EXTENSION) require(m.relatedId != null && s.installmentById[m.relatedId]?.loanId == m.loanId && m.date in s.loanById.getValue(m.loanId).loanDate..today.toString()) { "Una ampliación no tiene una cuota asociada." }
         }
+        val paymentGroups = s.payments.groupBy { s.installmentById.getValue(it.installmentId).loanId to it.createdAt }
+        s.movements.filter { it.type == MovementType.PARTIAL_PAYMENT }.groupBy { it.loanId to it.createdAt }.forEach { (key, group) ->
+            val m = group.single()
+            val parts = paymentGroups[key].orEmpty()
+            require(m.amount > 0 && parts.all { it.paymentDate == m.date } && parts.sumOf { it.amount } == m.amount &&
+                (m.percentBps == null || m.percentBps in 0..10_000)) { "El abono no coincide con los pagos de sus cuotas." }
+        }
+        s.allocations
         require(s.inflationRates.map { it.month }.distinct().size == s.inflationRates.size && s.inflationRates.all {
             runCatching { YearMonth.parse(it.month).toString() == it.month }.getOrDefault(false) && it.rateBps in 0..100_000
         }) { "La copia contiene tasas mensuales de inflación inválidas." }

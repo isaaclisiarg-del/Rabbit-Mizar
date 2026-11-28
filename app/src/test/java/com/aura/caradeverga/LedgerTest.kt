@@ -184,6 +184,31 @@ class LedgerTest {
         assertTrue(updated.movements.any { it.type == MovementType.RESCHEDULED })
     }
 
+    @Test fun correctionsKeepScheduleAndNeverSpendAnUndeliveredExtension() = runBlocking {
+        val customer = isaac()
+        val start = today.minusMonths(2)
+        val id = repo.newLoan(customer, LoanInput(200_000, 2, start, today, Frequency.MONTHLY, 0), today)
+        val ext = repo.extendLoan(id, 300_000, today, 0, null, today = today)
+        val p = repo.registerLoanPayment(id, 50_000, today, 1000, today = today)
+        repo.extendLoan(id, 100_000, today, 0, null, today = today)
+        val original = repo.snapshot()
+        assertEquals(550_000L, original.pending)
+        assertTrue(runCatching { repo.registerLoanPayment(id, 200_001, today.minusDays(1), today = today) }.isFailure)
+        assertEquals(original, repo.snapshot())
+        val first = original.installmentsByLoan.getValue(id).single { it.number == 1 }
+        repo.reschedule(id, mapOf(first.id to today.plusDays(7)), today)
+        repo.editLoan(id, "Isaac", 200_000, 0, 2, start, today.plusDays(7), Frequency.MONTHLY, "Actualizado", today)
+        assertEquals(first.originalAmount, repo.snapshot().installmentById.getValue(first.id).originalAmount)
+        repo.correctMovement(id, ext, 250_000, today, 0, "Importe corregido", today)
+        repo.correctMovement(id, p, 60_000, today, 0, "Recibo corregido", today)
+        val corrected = repo.snapshot()
+        assertEquals(490_000L, corrected.pending)
+        assertEquals(2, corrected.movements.count { it.type == MovementType.CORRECTION })
+        assertEquals(corrected, Backup.decode(Backup.encode(corrected), today))
+        repo.registerLoanPayment(id, corrected.pending, today, today = today)
+        assertEquals(0L, repo.snapshot().pending)
+    }
+
     @Test fun monthlyInflationIsInformationalPersistentAndIncludedInBackup() = runBlocking {
         assertEquals(9_091L, InflationMath.loss(100_000, LocalDate.of(2026, 10, 1), LocalDate.of(2026, 11, 1),
             mapOf("2026-10" to MonthlyInflation("2026-10", 1000)), 0))

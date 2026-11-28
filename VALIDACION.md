@@ -10,6 +10,12 @@
 - La primera ejecución del workflow de GitHub se detuvo en `setup-android`, antes de tests o compilación. El workflow se quitó según la indicación de compilar desde el celular. La compilación Android completa no se ejecutó aquí: Gradle 8.10.2 no pudo descargarse por la red del entorno.
 - No se generó APK. No se encontró el almacén/credenciales de firma original en las ubicaciones privadas de compilación disponibles. La actualización firmada no está preparada y no debe instalarse sobre la versión existente hasta compilar con la firma original.
 
+### Auditoría de 1.3.0
+
+Se ejecutaron cinco pruebas JUnit del modelo y un escenario del repositorio con un DAO en memoria. Cubren adelantos de capital, abonos, correcciones, reprogramación, liquidación y reversión, cronología e inflación. Se verificó el ciclo de exportación e importación en JVM. También se ejecutaron las dos migraciones SQL en una base SQLite creada con el esquema 1, con un cliente, un préstamo, una cuota y un pago, y se comprobó su saldo después de reabrirla. La compilación de Compose, el procesamiento de Room y las pruebas Android quedan pendientes para el dispositivo de compilación.
+
+## Resultados históricos de la versión 1.1.0
+
 24 pruebas automatizadas aprobadas; 0 fallos, errores u omitidas. Compilación release firmada completada. Lint: 0 errores y 1 advertencias. Los resultados XML y las capturas renderizadas están en `verificacion/`.
 
 ## Función agregada
